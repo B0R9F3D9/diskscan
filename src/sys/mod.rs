@@ -265,6 +265,33 @@ pub fn read_dir(path: &Path) -> io::Result<Vec<DirEntryInfo>> {
     reader.read_root()
 }
 
+/// Lists one directory without following a symlink in the final component.
+///
+/// The incremental cache updater needs this: a directory that was replaced by
+/// a symlink must not cause the target to be scanned.
+///
+/// # Errors
+///
+/// See [`read_dir`]. Returns `ELOOP` when `path` is a symlink.
+pub(crate) fn read_dir_nofollow(path: &Path) -> io::Result<Vec<DirEntryInfo>> {
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+    // SAFETY: `c_path` is a valid NUL-terminated path for the duration of the
+    // call.
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a fresh, valid descriptor owned by this function.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    read_dir_fd(fd.as_fd())
+}
+
 fn read_dir_fd(fd: BorrowedFd<'_>) -> io::Result<Vec<DirEntryInfo>> {
     let mut buf = vec![0_u64; BULK_BUFFER_U64];
     let mut entries = Vec::new();

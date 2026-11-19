@@ -45,13 +45,26 @@ type FSEventStreamEventId = u64;
 type FSEventStreamCreateFlags = u32;
 type FSEventStreamEventFlags = u32;
 
-/// Result of replaying historical events for a cached root.
+/// How much of the historical event stream to collect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplayMode {
+    /// Stop after the first relevant event. Used when any change forces a
+    /// full rescan and collecting the rest would only add latency.
+    First,
+    /// Collect every relevant event until `HistoryDone`. More events than
+    /// `max_events` are reported as [`Replay::TooManyEvents`].
+    Collect { max_events: usize },
+}
+
+/// Result of replaying historical events for a cached root.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Replay {
     /// The event stream is complete and nothing under the root changed.
     Clean,
-    /// At least one normal event under the root was observed.
-    Changed,
+    /// Relevant events, in the order FSEvents reported them.
+    Events(Vec<PathBuf>),
+    /// More events were observed than the caller is prepared to apply.
+    TooManyEvents,
     /// FSEvents reported a condition that requires a full scan.
     MustRescan,
     /// History was not fully replayed before the timeout.
@@ -206,13 +219,15 @@ pub(crate) fn device_uuid(dev: u64) -> Option<[u8; 16]> {
 /// Replays events under `root` since `since`.
 ///
 /// `ignore` contains cache paths that must not invalidate the scan (the cache
-/// writer lives there). The function returns as soon as a relevant event is
-/// seen; it only waits for `HistoryDone` when the tree may still be clean.
+/// writer lives there). [`ReplayMode::First`] returns as soon as a relevant
+/// event is seen; [`ReplayMode::Collect`] waits for `HistoryDone` and returns
+/// the complete set of paths.
 pub(crate) fn replay(
     root: &Path,
     since: u64,
     ignore: &[PathBuf],
     timeout: Duration,
+    mode: ReplayMode,
 ) -> io::Result<Replay> {
     if since == 0 || since == u64::MAX {
         return Err(io::Error::new(
@@ -247,8 +262,11 @@ pub(crate) fn replay(
         root: root.to_path_buf(),
         ignore: ignore.to_vec(),
         history_done: false,
-        relevant_events: 0,
         must_rescan: false,
+        events: Vec::new(),
+        mode,
+        stop: false,
+        too_many: false,
     };
     let mut context = FSEventStreamContext {
         version: 0,
@@ -278,9 +296,9 @@ pub(crate) fn replay(
     let mut stream = Stream::new(raw);
 
     // SAFETY: `kCFRunLoopDefaultMode` is an immortal CFString constant.
-    let mode = unsafe { kCFRunLoopDefaultMode };
+    let run_loop_mode = unsafe { kCFRunLoopDefaultMode };
     // SAFETY: `raw` is a live stream and the current thread has a run loop.
-    unsafe { FSEventStreamScheduleWithRunLoop(raw, CFRunLoopGetCurrent(), mode) };
+    unsafe { FSEventStreamScheduleWithRunLoop(raw, CFRunLoopGetCurrent(), run_loop_mode) };
     stream.scheduled = true;
 
     // SAFETY: `raw` was scheduled above.
@@ -291,7 +309,7 @@ pub(crate) fn replay(
 
     let deadline = Instant::now() + timeout;
     loop {
-        if collector.history_done || collector.must_rescan || collector.relevant_events != 0 {
+        if collector.history_done || collector.must_rescan || collector.stop {
             break;
         }
         let now = Instant::now();
@@ -304,7 +322,7 @@ pub(crate) fn replay(
             .min(0.05);
         // SAFETY: `mode` is a valid run-loop mode and the stream is active on
         // this run loop.
-        let result = unsafe { CFRunLoopRunInMode(mode, remaining, 1) };
+        let result = unsafe { CFRunLoopRunInMode(run_loop_mode, remaining, 1) };
         if result == RUN_LOOP_FINISHED {
             break;
         }
@@ -312,8 +330,15 @@ pub(crate) fn replay(
 
     let outcome = if collector.must_rescan {
         Replay::MustRescan
-    } else if collector.relevant_events > 0 {
-        Replay::Changed
+    } else if collector.too_many {
+        Replay::TooManyEvents
+    } else if !collector.events.is_empty() {
+        if collector.history_done || matches!(mode, ReplayMode::First) {
+            Replay::Events(collector.events)
+        } else {
+            // A partial event list cannot be applied safely.
+            Replay::TimedOut
+        }
     } else if collector.history_done {
         Replay::Clean
     } else {
@@ -326,13 +351,47 @@ struct Collector {
     root: PathBuf,
     ignore: Vec<PathBuf>,
     history_done: bool,
-    relevant_events: u64,
     must_rescan: bool,
+    events: Vec<PathBuf>,
+    mode: ReplayMode,
+    stop: bool,
+    too_many: bool,
 }
 
 impl Collector {
     fn is_ignored(&self, path: &Path) -> bool {
         self.ignore.iter().any(|ignored| path.starts_with(ignored))
+    }
+
+    /// Records a relevant path and returns `true` when replay can stop early.
+    fn record(&mut self, path: &Path) -> bool {
+        if self.is_ignored(path) {
+            return false;
+        }
+
+        // A coalesced event can be reported at an ancestor of the watched
+        // root; it is still relevant because a full scan is required.
+        if !path.starts_with(&self.root) && !(self.must_rescan && self.root.starts_with(path)) {
+            return false;
+        }
+
+        match self.mode {
+            ReplayMode::First => {
+                self.events.push(path.to_path_buf());
+                self.stop = true;
+                true
+            }
+            ReplayMode::Collect { max_events } => {
+                if self.events.len() >= max_events {
+                    self.too_many = true;
+                    self.stop = true;
+                    true
+                } else {
+                    self.events.push(path.to_path_buf());
+                    false
+                }
+            }
+        }
     }
 }
 
@@ -376,16 +435,8 @@ unsafe extern "C" fn event_callback(
         let path_bytes = unsafe { CStr::from_ptr(path_ptr) }.to_bytes();
         let path = Path::new(OsStr::from_bytes(path_bytes));
 
-        if collector.is_ignored(path) {
-            continue;
-        }
-
-        // A coalesced event can be reported at an ancestor of the watched
-        // root; it is still relevant because a full scan is required.
-        if path.starts_with(&collector.root)
-            || (collector.must_rescan && collector.root.starts_with(path))
-        {
-            collector.relevant_events = collector.relevant_events.saturating_add(1);
+        if collector.record(path) {
+            break;
         }
     }
 }
@@ -477,7 +528,14 @@ mod tests {
         for _ in 0..5 {
             let since = current_event_id();
             assert_ne!(since, 0, "FSEvents event id");
-            let outcome = replay(&root, since, &[], Duration::from_secs(2)).expect("replay");
+            let outcome = replay(
+                &root,
+                since,
+                &[],
+                Duration::from_secs(2),
+                ReplayMode::Collect { max_events: 64 },
+            )
+            .expect("replay");
             if outcome == Replay::Clean {
                 return;
             }
@@ -497,12 +555,25 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let outcome = replay(&root, since, &[], Duration::from_secs(2)).expect("replay");
+            let outcome = replay(
+                &root,
+                since,
+                &[],
+                Duration::from_secs(2),
+                ReplayMode::Collect { max_events: 64 },
+            )
+            .expect("replay");
             if outcome != Replay::Clean {
-                assert!(
-                    matches!(outcome, Replay::Changed | Replay::MustRescan),
-                    "unexpected replay outcome: {outcome:?}"
-                );
+                match outcome {
+                    Replay::Events(events) => {
+                        assert!(
+                            events.iter().any(|path| path.ends_with("new.txt")),
+                            "change was not reported: {events:?}"
+                        );
+                    }
+                    Replay::MustRescan | Replay::TimedOut | Replay::TooManyEvents => {}
+                    Replay::Clean => unreachable!(),
+                }
                 return;
             }
             assert!(
@@ -528,6 +599,7 @@ mod tests {
             since,
             std::slice::from_ref(&cache),
             Duration::from_secs(2),
+            ReplayMode::Collect { max_events: 64 },
         )
         .expect("replay");
         assert_eq!(outcome, Replay::Clean);

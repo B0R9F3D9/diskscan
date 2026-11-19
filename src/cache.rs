@@ -3,7 +3,8 @@
 //! The cache stores the finished directory tree, counters, the volume UUID,
 //! the per-device FSEvents UUID, and the event ID captured *before* the scan.
 //! On the next run the event ID is replayed: a clean replay serves the cached
-//! tree instantly, while any relevant event falls back to a full rescan.
+//! tree instantly, and relevant paths are applied incrementally. Events that
+//! cannot be applied safely trigger a full rescan.
 
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
@@ -17,7 +18,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 
-use crate::fsevents::{self, Replay};
+use crate::fsevents::{self, Replay, ReplayMode};
+use crate::incremental::{self, Fallback};
 use crate::scan::{self, ScanOptions, ScanResult, ScanStats, StatsSnapshot, absolute_path};
 use crate::tree::{DirId, DirNode, DirTree, NO_PARENT};
 
@@ -59,8 +61,13 @@ pub enum CacheRefreshReason {
     VolumeUnavailable,
     /// The per-device FSEvents UUID changed; history is no longer valid.
     EventStreamChanged,
-    /// Filesystem events were observed under the root.
-    EventsUnderRoot,
+    /// The cached tree contains duplicate hard links, so a partial rescan
+    /// cannot account for inodes that cross subtree boundaries.
+    HardlinksRequireFullScan,
+    /// More events were recorded than a single incremental update can apply.
+    TooManyEvents,
+    /// The event paths could not be applied to the cached tree safely.
+    IncrementalUnavailable,
     /// FSEvents could not be initialized or replayed.
     FseventsUnavailable,
     /// FSEvents reported dropped or coalesced events that require a rescan.
@@ -90,7 +97,9 @@ impl CacheRefreshReason {
             Self::VolumeChanged => "volume UUID changed",
             Self::VolumeUnavailable => "volume UUID unavailable",
             Self::EventStreamChanged => "FSEvents history changed",
-            Self::EventsUnderRoot => "filesystem events under root",
+            Self::HardlinksRequireFullScan => "hardlinks require a full scan",
+            Self::TooManyEvents => "too many filesystem events",
+            Self::IncrementalUnavailable => "incremental update unavailable",
             Self::FseventsUnavailable => "FSEvents unavailable",
             Self::FseventsMustRescan => "FSEvents requested a full rescan",
             Self::FseventsTimedOut => "FSEvents replay timed out",
@@ -109,6 +118,13 @@ pub enum CacheState {
     Disabled,
     /// The tree was served from the cache and FSEvents reported no changes.
     Hit,
+    /// Only directories touched by FSEvents were re-read.
+    Updated {
+        /// Directories whose immediate entries were re-read.
+        dirs: usize,
+        /// Events consumed by the update.
+        events: usize,
+    },
     /// A full scan was performed (and the cache was refreshed when possible).
     Refreshed(CacheRefreshReason),
 }
@@ -120,6 +136,7 @@ impl CacheState {
         match self {
             Self::Disabled => "disabled",
             Self::Hit => "hit",
+            Self::Updated { .. } => "incremental update",
             Self::Refreshed(reason) => reason.label(),
         }
     }
@@ -155,6 +172,12 @@ struct CachedTree {
 
 enum Probe {
     Hit(ScanResult),
+    Updated {
+        result: ScanResult,
+        dirs: usize,
+        events: usize,
+        warning: Option<String>,
+    },
     Refresh {
         reason: CacheRefreshReason,
         warning: Option<String>,
@@ -164,8 +187,9 @@ enum Probe {
 /// Runs a cached scan.
 ///
 /// A cache hit returns the stored tree with an elapsed time covering only the
-/// cache load and FSEvents replay. Any relevant change falls back to [`scan`]
-/// and rewrites the cache.
+/// cache load and FSEvents replay. Relevant event paths are applied to the
+/// cached tree; updates that cannot be applied safely fall back to [`scan`]
+/// and rewrite the cache.
 ///
 /// # Errors
 ///
@@ -252,6 +276,18 @@ fn scan_cached_inner(
                 result,
                 state: CacheState::Hit,
                 warning: None,
+            });
+        }
+        Probe::Updated {
+            result,
+            dirs,
+            events,
+            warning,
+        } => {
+            return Ok(CachedScan {
+                result,
+                state: CacheState::Updated { dirs, events },
+                warning,
             });
         }
         Probe::Refresh { reason, warning } => (reason, warning),
@@ -371,11 +407,11 @@ fn try_cache(
         return refresh(CacheRefreshReason::EventStreamChanged, None);
     }
 
-    let current_id = fsevents::current_event_id();
-    if current_id == 0 || cached.meta.event_id == 0 {
+    let next_event_id = fsevents::current_event_id();
+    if next_event_id == 0 || cached.meta.event_id == 0 {
         return refresh(CacheRefreshReason::NoEventId, None);
     }
-    if current_id < cached.meta.event_id {
+    if next_event_id < cached.meta.event_id {
         return refresh(CacheRefreshReason::EventStreamChanged, None);
     }
 
@@ -383,37 +419,122 @@ fn try_cache(
     // event ID can lag behind an event that was already recorded, and a
     // short-circuit here would miss that change.
     let ignore = [cache_dir.to_path_buf()];
+    let incremental_possible = cached.meta.stats.hardlink_dups == 0;
+    let mode = if incremental_possible {
+        ReplayMode::Collect {
+            max_events: incremental::MAX_EVENTS,
+        }
+    } else {
+        // Any event forces a full scan, so do not wait for the whole history.
+        ReplayMode::First
+    };
+
     match fsevents::replay(
         canonical_root,
         cached.meta.event_id,
         &ignore,
         REPLAY_TIMEOUT,
+        mode,
     ) {
-        Ok(Replay::Clean) => {}
-        Ok(Replay::Changed) => {
-            return refresh(CacheRefreshReason::EventsUnderRoot, None);
+        Ok(Replay::Clean) => {
+            let CachedTree { meta, mut tree } = cached;
+            tree.root_path = display_root.to_path_buf();
+            Probe::Hit(ScanResult {
+                tree,
+                stats: meta.stats,
+                elapsed: started.elapsed(),
+            })
         }
-        Ok(Replay::MustRescan) => {
-            return refresh(CacheRefreshReason::FseventsMustRescan, None);
+        Ok(Replay::Events(events)) => {
+            if !incremental_possible {
+                return refresh(CacheRefreshReason::HardlinksRequireFullScan, None);
+            }
+            incremental_update(
+                cached,
+                canonical_root,
+                display_root,
+                cache_path,
+                options,
+                started,
+                next_event_id,
+                &events,
+            )
         }
-        Ok(Replay::TimedOut) => {
-            return refresh(CacheRefreshReason::FseventsTimedOut, None);
+        Ok(Replay::TooManyEvents) => refresh(CacheRefreshReason::TooManyEvents, None),
+        Ok(Replay::MustRescan) => refresh(CacheRefreshReason::FseventsMustRescan, None),
+        Ok(Replay::TimedOut) => refresh(CacheRefreshReason::FseventsTimedOut, None),
+        Err(error) => refresh(
+            CacheRefreshReason::FseventsUnavailable,
+            Some(format!("FSEvents replay failed: {error}")),
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn incremental_update(
+    cached: CachedTree,
+    canonical_root: &Path,
+    display_root: &Path,
+    cache_path: &Path,
+    options: &ScanOptions,
+    started: Instant,
+    next_event_id: u64,
+    events: &[PathBuf],
+) -> Probe {
+    let CachedTree { meta, mut tree } = cached;
+    let applied = match incremental::apply(&mut tree, &meta.stats, canonical_root, events, options)
+    {
+        Ok(applied) => applied,
+        Err(Fallback::Hardlinks) => {
+            return refresh(CacheRefreshReason::HardlinksRequireFullScan, None);
         }
-        Err(error) => {
-            return refresh(
-                CacheRefreshReason::FseventsUnavailable,
-                Some(format!("FSEvents replay failed: {error}")),
-            );
+        Err(Fallback::Unavailable) => {
+            return refresh(CacheRefreshReason::IncrementalUnavailable, None);
+        }
+    };
+
+    // Do not persist a tree that spans a root or volume change.
+    if !fs::canonicalize(display_root).is_ok_and(|root| root == canonical_root) {
+        return refresh(CacheRefreshReason::RootChanged, None);
+    }
+    let volume_after = crate::sys::volume_uuid(canonical_root).ok();
+    if volume_after != Some(meta.volume_uuid) {
+        return refresh(CacheRefreshReason::VolumeChanged, None);
+    }
+    let event_after = fs::metadata(canonical_root)
+        .ok()
+        .and_then(|metadata| fsevents::device_uuid(metadata.dev()));
+    if event_after != Some(meta.event_uuid) {
+        return refresh(CacheRefreshReason::EventStreamChanged, None);
+    }
+
+    let mut warning = None;
+    if !options.cancel.load(Ordering::Relaxed) {
+        let new_meta = CacheMeta {
+            root: canonical_root.to_path_buf(),
+            volume_uuid: meta.volume_uuid,
+            event_uuid: meta.event_uuid,
+            event_id: next_event_id,
+            cross_mounts: meta.cross_mounts,
+            max_depth: meta.max_depth,
+            stats: applied.stats,
+        };
+        if let Err(error) = save_cache(cache_path, &new_meta, &tree) {
+            warning = Some(format!("cannot write cache: {error}"));
         }
     }
 
-    let CachedTree { meta, mut tree } = cached;
     tree.root_path = display_root.to_path_buf();
-    Probe::Hit(ScanResult {
-        tree,
-        stats: meta.stats,
-        elapsed: started.elapsed(),
-    })
+    Probe::Updated {
+        result: ScanResult {
+            tree,
+            stats: applied.stats,
+            elapsed: started.elapsed(),
+        },
+        dirs: applied.updated_dirs,
+        events: events.len(),
+        warning,
+    }
 }
 
 fn refresh(reason: CacheRefreshReason, warning: Option<String>) -> Probe {

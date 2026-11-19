@@ -146,22 +146,51 @@ UUID, and the system event ID captured before the scan. On the next run
 `diskscan` replays FSEvents since that ID:
 
 - no event under the root and `HistoryDone` received → serve the cached tree;
-- any event, dropped/coalesced event, root change, or replay timeout → full
-  rescan;
+- relevant paths → re-read only the directories that contain them, keeping
+  unchanged child subtrees (see below);
+- dropped/coalesced events, a root change, a replay timeout, or more than
+  8192 events → full rescan;
 - a changed volume/device UUID or a corrupt/old cache → full rescan.
+
+### Incremental updates
+
+Each event path is mapped to the deepest cached directory it names. The
+immediate entries of that directory are re-read, new directories are scanned
+once, deleted or renamed entries are dropped, and unchanged subtrees keep
+their cached totals. Ancestor totals are recomputed from per-directory values
+captured before the update. A run that applied events prints:
+
+```text
+Cache: updated incrementally (1 dirs, 1 events)
+```
+
+Updates fall back to a full scan when:
+
+- the cached scan found duplicate hard links (`Hardlinks: ... duplicates
+  counted once`) or a re-read directory contains a file with
+  `link_count > 1` — inode ownership across subtree boundaries would be
+  ambiguous;
+- FSEvents drops or coalesces history, the replay times out, more than 8192
+  events arrive, or the root/volume changes during the update.
+
+Diagnostic counters (`errors`, `permission denied`, `skipped mounts`) are
+recomputed from node flags after an incremental update, so they count affected
+directories rather than individual failed operations. The `dataless` and
+`hardlink` counters are carried over from the last full scan.
 
 Cache files are written atomically (`temp` + `rename`) with mode `0600`,
 a versioned header, and an FNV-1a checksum. A cache hit of the repository tree
 (5.4k directories) took ~11 ms in a quiet run; the FSEvents replay overhead is
-typically 10–35 ms. A full scan takes ~70–80 ms, so for very small trees a full
-scan can be faster.
+typically 10–35 ms. A full scan takes ~70–80 ms. Incremental updates of
+`~/Downloads` (125 directories) took ~13–25 ms when one file changed.
 
 Notes:
 
 - `--cross-mounts` disables the cache: one FSEvents stream cannot observe all
   devices that such a scan enters.
-- Any event under the root invalidates the whole tree, so `/` and other busy
-  roots often rescan. Incremental subtree updates are the next step.
+- Incremental updates need a tree without duplicate hard links. `/` and Cargo
+  `target` trees often contain duplicates, so they fall back to a full scan
+  when something changes.
 - If the cache directory is inside the scanned tree, the cache file's own size
   may be slightly stale; use `--cache-dir` outside the tree for exact totals.
 - The first repeat after a scan can refresh once if FSEvents has not finished
@@ -302,19 +331,19 @@ cargo doc --no-deps
 The integration tests build a temporary tree with a sparse file, a hard link,
 a symlink, and nested directories, then compare `read_dir` with `lstat` and
 the scanner total with `du -sk`. Cache tests cover binary roundtrips,
-corruption rejection, FSEvents replay, and a clean cache hit.
+corruption rejection, FSEvents replay, and a clean cache hit. Incremental
+update tests compare every directory's totals with a fresh scan after file
+changes, new/removed/renamed directories, type changes, depth limits, and
+hard-link fallbacks.
 
 ## Roadmap
 
 Completed: FFI/parser, parallel scanner, compact directory tree, text/NDJSON
-CLI, TUI, Criterion benchmarks, and the persistent cache with FSEvents replay
-and full-rescan fallback.
+CLI, TUI, Criterion benchmarks, the persistent cache with FSEvents replay,
+and incremental subtree updates with hardlink-safe fallback.
 
 Remaining:
 
-- **Phase 5b** — incremental cache updates: rescan only affected subtrees
-  instead of the whole root; seed hardlink deduplication from the cache or
-  fall back when links cross subtree boundaries.
 - **Phase 6** — APFS clone-aware accounting via `ATTR_CMNEXT_PRIVATESIZE` /
   `CLONEID`.
 - Top-N files in CLI output.
@@ -322,11 +351,14 @@ Remaining:
 
 ## Limitations
 
-- Any relevant filesystem event invalidates the whole cached root; incremental
-  subtree updates are not implemented yet.
+- Incremental updates fall back to a full scan on trees with duplicate hard
+  links, dropped/coalesced FSEvents history, replay timeouts, or more than
+  8192 events.
 - `--cross-mounts` bypasses the cache.
 - Changing Full Disk Access or TCC permissions may not generate an FSEvents
   event; run with `--refresh` after changing permissions.
+- The `dataless` and `hardlink` counters are not recomputed by incremental
+  updates.
 - No APFS clone-aware "space freed on delete" metric yet.
 - No deletion from the TUI (deliberately read-only).
 - macOS only.

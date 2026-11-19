@@ -14,6 +14,7 @@ pub mod bench_support;
 pub mod cache;
 mod fsevents;
 mod hardlinks;
+mod incremental;
 
 pub mod report;
 pub mod scan;

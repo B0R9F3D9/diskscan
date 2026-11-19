@@ -116,6 +116,9 @@ fn run_scan(args: ScanArgs) -> Result<()> {
         match cached.state {
             CacheState::Disabled => {}
             CacheState::Hit => eprintln!("Cache: hit"),
+            CacheState::Updated { dirs, events } => {
+                eprintln!("Cache: updated incrementally ({dirs} dirs, {events} events)");
+            }
             CacheState::Refreshed(reason) => {
                 eprintln!("Cache: refreshed ({})", reason.label());
             }

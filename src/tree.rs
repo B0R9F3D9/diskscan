@@ -219,6 +219,13 @@ impl DirTree {
         self.child_offsets = offsets;
     }
 
+    /// Rebuilds the CSR child index and sort order without rolling sizes up
+    /// again. Incremental updates maintain subtree totals themselves.
+    pub(crate) fn rebuild_index(&mut self) {
+        self.build_csr();
+        self.sort_children();
+    }
+
     fn sort_children(&mut self) {
         let nodes = &self.nodes;
         let names = &self.names;

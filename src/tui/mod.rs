@@ -200,6 +200,9 @@ impl App {
             app.status = match state {
                 CacheState::Disabled => None,
                 CacheState::Hit => Some("loaded from cache (FSEvents clean)".to_owned()),
+                CacheState::Updated { dirs, events } => Some(format!(
+                    "cache updated incrementally ({dirs} dirs from {events} events)"
+                )),
                 CacheState::Refreshed(reason) => {
                     Some(format!("cache refreshed: {}", reason.label()))
                 }
