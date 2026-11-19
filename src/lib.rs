@@ -9,6 +9,8 @@
 #[cfg(not(target_os = "macos"))]
 compile_error!("diskscan currently supports macOS only");
 
+#[doc(hidden)]
+pub mod bench_support;
 mod hardlinks;
 
 pub mod report;

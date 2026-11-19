@@ -160,7 +160,7 @@ fn decode_entry<'a>(entry: &'a [u8]) -> Option<Entry<'a>> {
 
 /// Walks `count` packed entries in `buf`, invoking `on_entry` for each valid
 /// one. Malformed or partial entries stop the walk instead of panicking.
-pub(super) fn parse_entries<F>(buf: &[u64], count: usize, on_entry: &mut F)
+pub(crate) fn parse_entries<F>(buf: &[u64], count: usize, on_entry: &mut F)
 where
     F: FnMut(Entry<'_>),
 {
@@ -197,133 +197,14 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bench_support::{EntryKind, EntrySpec, encode_record, to_words};
     use crate::sys::{VDIR, VREG};
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Kind {
-        Dir,
-        File,
-    }
-
-    struct Spec<'a> {
-        name: &'a [u8],
-        error: u32,
-        dev: i32,
-        obj_type: u32,
-        flags: u32,
-        file_id: u64,
-        mount_status: u32,
-        link_count: u32,
-        alloc: u64,
-        logical: u64,
-        kind: Kind,
-    }
-
-    fn push_u32(out: &mut Vec<u8>, value: u32) {
-        out.extend_from_slice(&value.to_le_bytes());
-    }
-
-    fn push_i32(out: &mut Vec<u8>, value: i32) {
-        out.extend_from_slice(&value.to_le_bytes());
-    }
-
-    fn push_i64(out: &mut Vec<u8>, value: i64) {
-        out.extend_from_slice(&value.to_le_bytes());
-    }
-
-    fn push_u64(out: &mut Vec<u8>, value: u64) {
-        out.extend_from_slice(&value.to_le_bytes());
-    }
-
-    fn build_entry(spec: &Spec<'_>) -> Vec<u8> {
-        let mut out = Vec::new();
-
-        let mut common = libc::ATTR_CMN_RETURNED_ATTRS
-            | ATTR_CMN_ERROR
-            | libc::ATTR_CMN_NAME
-            | libc::ATTR_CMN_DEVID
-            | libc::ATTR_CMN_OBJTYPE
-            | libc::ATTR_CMN_FLAGS
-            | libc::ATTR_CMN_FILEID;
-        if spec.error != 0 {
-            common |= ATTR_CMN_ERROR;
-        }
-        let dir = if spec.kind == Kind::Dir {
-            libc::ATTR_DIR_MOUNTSTATUS
-        } else {
-            0
-        };
-        let file = if spec.kind == Kind::File {
-            libc::ATTR_FILE_LINKCOUNT | libc::ATTR_FILE_ALLOCSIZE | libc::ATTR_FILE_DATALENGTH
-        } else {
-            0
-        };
-
-        // entry_len placeholder
-        out.extend_from_slice(&[0_u8; 4]);
-        // attribute_set_t
-        push_u32(&mut out, common);
-        push_u32(&mut out, 0);
-        push_u32(&mut out, dir);
-        push_u32(&mut out, file);
-        push_u32(&mut out, 0);
-        // ATTR_CMN_ERROR
-        push_u32(&mut out, spec.error);
-        // ATTR_CMN_NAME placeholder (attrreference_t)
-        let name_ref_pos = out.len();
-        out.extend_from_slice(&[0_u8; 8]);
-        // ATTR_CMN_DEVID, OBJTYPE, FLAGS, FILEID
-        push_i32(&mut out, spec.dev);
-        push_u32(&mut out, spec.obj_type);
-        push_u32(&mut out, spec.flags);
-        push_u64(&mut out, spec.file_id);
-        // dirattr
-        if spec.kind == Kind::Dir {
-            push_u32(&mut out, spec.mount_status);
-        }
-        // fileattr
-        if spec.kind == Kind::File {
-            push_u32(&mut out, spec.link_count);
-            push_i64(&mut out, spec.alloc as i64);
-            push_i64(&mut out, spec.logical as i64);
-        }
-
-        let name_pos = out.len();
-        out.extend_from_slice(spec.name);
-        out.push(0);
-        while out.len() % 4 != 0 {
-            out.push(0);
-        }
-
-        let entry_len = out.len() as u32;
-        out[0..4].copy_from_slice(&entry_len.to_le_bytes());
-        let name_offset = (name_pos - name_ref_pos) as i32;
-        out[name_ref_pos..name_ref_pos + 4].copy_from_slice(&name_offset.to_le_bytes());
-        let name_len = (spec.name.len() + 1) as u32;
-        out[name_ref_pos + 4..name_ref_pos + 8].copy_from_slice(&name_len.to_le_bytes());
-
-        out
-    }
-
-    fn as_u64_buf(bytes: &[u8]) -> Vec<u64> {
-        let mut padded = bytes.to_vec();
-        while !padded.len().is_multiple_of(8) {
-            padded.push(0);
-        }
-        padded
-            .chunks(8)
-            .map(|chunk| {
-                let array: [u8; 8] = chunk.try_into().expect("8-byte chunk");
-                u64::from_ne_bytes(array)
-            })
-            .collect()
-    }
 
     type ParsedEntry = (Vec<u8>, i32, u32, u32, u64, u32, u32, u64, u64);
 
-    fn parse_one(spec: &Spec<'_>) -> Option<ParsedEntry> {
-        let bytes = build_entry(spec);
-        let buf = as_u64_buf(&bytes);
+    fn parse_one(spec: &EntrySpec<'_>) -> Option<ParsedEntry> {
+        let bytes = encode_record(spec);
+        let buf = to_words(&bytes);
         let mut result = None;
         parse_entries(&buf, 1, &mut |entry| {
             result = Some((
@@ -341,19 +222,18 @@ mod tests {
         result
     }
 
-    fn base_spec(name: &[u8]) -> Spec<'_> {
-        Spec {
+    fn base_spec(name: &[u8]) -> EntrySpec<'_> {
+        EntrySpec {
             name,
+            kind: EntryKind::File,
             error: 0,
             dev: 42,
-            obj_type: VREG,
             flags: 0x1234,
             file_id: 99,
             mount_status: 0,
             link_count: 1,
             alloc: 4096,
             logical: 123,
-            kind: Kind::File,
         }
     }
 
@@ -375,8 +255,7 @@ mod tests {
     #[test]
     fn decodes_dir_entry() {
         let mut spec = base_spec(b"subdir");
-        spec.obj_type = VDIR;
-        spec.kind = Kind::Dir;
+        spec.kind = EntryKind::Dir;
         spec.mount_status = 1;
         spec.alloc = 0;
         spec.logical = 0;
@@ -397,8 +276,8 @@ mod tests {
     #[test]
     fn skips_truncated_and_malformed_entries() {
         let spec = base_spec(b"hello");
-        let bytes = build_entry(&spec);
-        let buf = as_u64_buf(&bytes);
+        let bytes = encode_record(&spec);
+        let buf = to_words(&bytes);
 
         // entry_len = 0
         let mut zero = vec![0_u64; buf.len()];
@@ -424,7 +303,7 @@ mod tests {
         let mut bad_name = bytes;
         let name_ref_pos = 28;
         bad_name[name_ref_pos..name_ref_pos + 4].copy_from_slice(&10_000_i32.to_le_bytes());
-        let bad_buf = as_u64_buf(&bad_name);
+        let bad_buf = to_words(&bad_name);
         parse_entries(&bad_buf, 1, &mut |_| {
             panic!("must not parse an out-of-range name")
         });
@@ -432,10 +311,10 @@ mod tests {
 
     #[test]
     fn parses_multiple_entries() {
-        let a = build_entry(&base_spec(b"a"));
-        let b = build_entry(&base_spec(b"b"));
+        let a = encode_record(&base_spec(b"a"));
+        let b = encode_record(&base_spec(b"b"));
         let combined = [a, b].concat();
-        let buf = as_u64_buf(&combined);
+        let buf = to_words(&combined);
         let mut names = Vec::new();
         parse_entries(&buf, 2, &mut |entry| {
             names.push(entry.name.to_bytes().to_vec());
@@ -454,7 +333,7 @@ mod tests {
                 state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
                 *byte = (state >> 32) as u8;
             }
-            let buf = as_u64_buf(&bytes);
+            let buf = to_words(&bytes);
             parse_entries(&buf, 8, &mut |_| {});
         }
     }

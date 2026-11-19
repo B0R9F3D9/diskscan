@@ -12,7 +12,7 @@ use std::path::Path;
 
 mod parse;
 
-pub(crate) use parse::Entry;
+pub(crate) use parse::{Entry, parse_entries};
 
 /// `ATTR_CMN_ERROR` is missing from the `libc` crate, but is documented in
 /// `<sys/attr.h>`.

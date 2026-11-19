@@ -16,6 +16,32 @@ cargo build --release
 
 Requires macOS. Tested on macOS 27.2.1 / arm64; the code is macOS-only.
 
+## Make targets
+
+`make` prints the available targets. The most useful:
+
+```bash
+make verify           # fmt-check + clippy + tests
+make bench            # all Criterion benchmarks
+make bench-quick      # smoke run with fewer samples
+make run-scan         # cargo run -- scan .
+make run-scan-release # optimized scan of .
+make run-tui          # open the TUI on .
+make doc              # build API documentation
+```
+
+To benchmark a real tree:
+
+```bash
+DISKSCAN_BENCH_ROOT=/System/Volumes/Data make bench-real
+```
+
+`ROOT` selects the scan/TUI path:
+
+```bash
+make run-scan ROOT="$HOME/Downloads"
+```
+
 ## Why it is fast
 
 - `getattrlistbulk(2)` returns names, types, sizes, inode numbers, link counts,
@@ -142,6 +168,51 @@ A fresh `du -skx /System/Volumes/Data` comparison was within 0.03%.
 These are warm-cache numbers; cold-cache runs depend on the APFS metadata
 cache and FileVault state. Grant Full Disk Access for complete totals.
 
+## Benchmarks
+
+Criterion benchmarks cover the parser, end-to-end scanning, tree
+post-processing, report writing, and on-demand directory listing:
+
+```bash
+cargo bench                 # all groups
+cargo bench --bench parse
+cargo bench --bench scan
+cargo bench --bench tree
+cargo bench -- --quick      # smoke run with fewer samples
+
+# Compare before/after an optimization
+cargo bench -- --save-baseline before
+cargo bench -- --baseline before
+```
+
+The scan benchmark builds a temporary fixture once: 64 directories × 256 files
+(16k entries) plus a 128-level linear chain. To benchmark a real tree:
+
+```bash
+DISKSCAN_BENCH_ROOT=/System/Volumes/Data cargo bench --bench scan
+```
+
+This adds a `scan_real` group with 10 samples; a full Data scan takes minutes.
+
+Median results on the same 8 GB M3 (warm cache, bench profile):
+
+| Benchmark | Median | Rate |
+|---|---:|---:|
+| `parser/8192` | 82 µs | ~100M records/s |
+| `parser_bytes/8k_records` | 82 µs | 8.8 GiB/s |
+| `scan/wide/1_thread` | 10.9 ms | 1.51M entries/s |
+| `scan/wide/auto_threads` | 5.5 ms | 2.99M entries/s |
+| `scan/deep/auto_threads` | 4.1 ms | 155k entries/s |
+| `dir_reader/256_files` | 129 µs | 1.98M entries/s |
+| `tree_finish/100000` | 1.18 ms | 85M dirs/s |
+| `tree_paths/all` (100k dirs) | 15.5 ms | 6.4M paths/s |
+| `report/json` (20k dirs) | 3.8 ms | 5.3M dirs/s |
+| `report/text` (20k dirs, depth 4) | 2.9 ms | 7.0M dirs/s |
+
+The synthetic wide fixture has only 64 sibling directories, so the auto-thread
+speedup is ~2×; the real Data volume scales to ~6× on 8 threads. Parser fixtures
+are built by the same record encoder used by the parser unit tests.
+
 ## JSON format
 
 The first line is metadata:
@@ -166,12 +237,27 @@ skipped, `8` autofs trigger skipped, `16` firmlink, `32` depth limit,
 cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test
+cargo bench --no-run
 cargo doc --no-deps
 ```
 
 The integration tests build a temporary tree with a sparse file, a hard link,
 a symlink, and nested directories, then compare `read_dir` with `lstat` and
 the scanner total with `du -sk`.
+
+## Roadmap
+
+Completed: FFI/parser, parallel scanner, compact directory tree, text/NDJSON
+CLI, TUI, and Criterion benchmarks.
+
+Remaining:
+
+- **Phase 5** — persistent cache and FSEvents replay (volume UUID, last event
+  id, fallback to a full scan when the cache is stale).
+- **Phase 6** — APFS clone-aware accounting via `ATTR_CMNEXT_PRIVATESIZE` /
+  `CLONEID`.
+- Top-N files in CLI output.
+- Packaging: universal binary/Homebrew, signing/notarization.
 
 ## Limitations
 
