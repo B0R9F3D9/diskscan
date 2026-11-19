@@ -26,7 +26,9 @@ make bench            # all Criterion benchmarks
 make bench-quick      # smoke run with fewer samples
 make run-scan         # cargo run -- scan .
 make run-scan-release # optimized scan of .
+make run-scan-cache   # scan with the persistent cache
 make run-tui          # open the TUI on .
+make run-tui-no-cache # open the TUI without the cache
 make doc              # build API documentation
 ```
 
@@ -70,6 +72,9 @@ Useful scan options:
 --apparent        rank/show logical bytes instead of allocated bytes
 --quiet           one tab-separated summary line
 --max-depth N     traversal depth limit (default 2048)
+--cache           persistent, FSEvents-validated cache
+--refresh         ignore the cache and rescan (implies --cache)
+--cache-dir DIR   override the cache directory
 ```
 
 Examples:
@@ -104,12 +109,65 @@ Enter, l, →     open directory
 Backspace, h, ← parent
 s               allocated / logical
 r               re-read the current directory's files
-R               rescan the whole tree
+R               rescan the whole tree and refresh the cache
 q, Esc          quit
 ```
 
 The TUI is read-only. It never opens files; only directories are opened, and
-mount points/autofs triggers are blocked from navigation.
+mount points/autofs triggers are blocked from navigation. It uses the
+persistent cache by default; pass `--no-cache`, `--refresh`, or `--cache-dir`
+to change that behaviour.
+
+## Persistent cache
+
+`scan` can reuse a previous tree; the TUI uses the cache by default:
+
+```bash
+# enable for a CLI scan
+diskscan scan ~/Downloads --cache
+
+# later runs replay FSEvents and print "Cache: hit"
+diskscan scan ~/Downloads --cache
+
+# force a full rebuild
+diskscan scan ~/Downloads --cache --refresh
+
+# choose another cache directory
+diskscan scan / --cache --cache-dir /Volumes/Cache/diskscan
+
+# TUI cache controls
+diskscan tui ~ --no-cache
+diskscan tui ~ --refresh
+```
+
+The cache lives in `~/Library/Caches/diskscan` by default. It stores the
+finished directory tree, counters, the volume UUID, the per-device FSEvents
+UUID, and the system event ID captured before the scan. On the next run
+`diskscan` replays FSEvents since that ID:
+
+- no event under the root and `HistoryDone` received → serve the cached tree;
+- any event, dropped/coalesced event, root change, or replay timeout → full
+  rescan;
+- a changed volume/device UUID or a corrupt/old cache → full rescan.
+
+Cache files are written atomically (`temp` + `rename`) with mode `0600`,
+a versioned header, and an FNV-1a checksum. A cache hit of the repository tree
+(5.4k directories) took ~11 ms in a quiet run; the FSEvents replay overhead is
+typically 10–35 ms. A full scan takes ~70–80 ms, so for very small trees a full
+scan can be faster.
+
+Notes:
+
+- `--cross-mounts` disables the cache: one FSEvents stream cannot observe all
+  devices that such a scan enters.
+- Any event under the root invalidates the whole tree, so `/` and other busy
+  roots often rescan. Incremental subtree updates are the next step.
+- If the cache directory is inside the scanned tree, the cache file's own size
+  may be slightly stale; use `--cache-dir` outside the tree for exact totals.
+- The first repeat after a scan can refresh once if FSEvents has not finished
+  assigning event IDs for changes that predate the scan; later runs stabilise.
+- The cache is conservative: if FSEvents history is unavailable, the scan
+  proceeds without using it.
 
 ## Full Disk Access
 
@@ -243,17 +301,20 @@ cargo doc --no-deps
 
 The integration tests build a temporary tree with a sparse file, a hard link,
 a symlink, and nested directories, then compare `read_dir` with `lstat` and
-the scanner total with `du -sk`.
+the scanner total with `du -sk`. Cache tests cover binary roundtrips,
+corruption rejection, FSEvents replay, and a clean cache hit.
 
 ## Roadmap
 
 Completed: FFI/parser, parallel scanner, compact directory tree, text/NDJSON
-CLI, TUI, and Criterion benchmarks.
+CLI, TUI, Criterion benchmarks, and the persistent cache with FSEvents replay
+and full-rescan fallback.
 
 Remaining:
 
-- **Phase 5** — persistent cache and FSEvents replay (volume UUID, last event
-  id, fallback to a full scan when the cache is stale).
+- **Phase 5b** — incremental cache updates: rescan only affected subtrees
+  instead of the whole root; seed hardlink deduplication from the cache or
+  fall back when links cross subtree boundaries.
 - **Phase 6** — APFS clone-aware accounting via `ATTR_CMNEXT_PRIVATESIZE` /
   `CLONEID`.
 - Top-N files in CLI output.
@@ -261,7 +322,11 @@ Remaining:
 
 ## Limitations
 
-- No persistent cache / FSEvents incremental updates yet.
+- Any relevant filesystem event invalidates the whole cached root; incremental
+  subtree updates are not implemented yet.
+- `--cross-mounts` bypasses the cache.
+- Changing Full Disk Access or TCC permissions may not generate an FSEvents
+  event; run with `--refresh` after changing permissions.
 - No APFS clone-aware "space freed on delete" metric yet.
 - No deletion from the TUI (deliberately read-only).
 - macOS only.

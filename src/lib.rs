@@ -11,6 +11,8 @@ compile_error!("diskscan currently supports macOS only");
 
 #[doc(hidden)]
 pub mod bench_support;
+pub mod cache;
+mod fsevents;
 mod hardlinks;
 
 pub mod report;
@@ -18,5 +20,8 @@ pub mod scan;
 pub mod sys;
 pub mod tree;
 
+pub use cache::{
+    CacheOptions, CacheRefreshReason, CacheState, CachedScan, scan_cached, scan_cached_with_stats,
+};
 pub use scan::{ScanOptions, ScanResult, ScanStats, StatsSnapshot, scan, scan_with_stats};
 pub use tree::{DirId, DirNode, DirTree, NO_PARENT, NodeFlags};

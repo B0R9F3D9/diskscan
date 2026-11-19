@@ -6,7 +6,8 @@ BENCH_JOBS ?= 1
 
 .PHONY: help check lint lint-fix fmt fmt-check fmt-fix verify test test-verbose \
 	bench bench-parse bench-scan bench-tree bench-quick bench-real \
-	run-scan run-scan-release run-tui run-tui-release \
+	run-scan run-scan-release run-scan-cache run-scan-cache-release \
+	run-tui run-tui-release run-tui-no-cache \
 	profile-scan profile-tui doc clean
 
 help: ## Show available Makefile targets
@@ -67,11 +68,20 @@ run-scan: ## Scan ROOT in dev mode (ROOT=. by default)
 run-scan-release: ## Scan ROOT in release mode
 	$(CARGO) run --release -- scan "$(ROOT)"
 
+run-scan-cache: ## Scan ROOT using the persistent cache
+	$(CARGO) run -- scan "$(ROOT)" --cache
+
+run-scan-cache-release: ## Scan ROOT using the persistent cache in release mode
+	$(CARGO) run --release -- scan "$(ROOT)" --cache
+
 run-tui: ## Open the TUI on ROOT in dev mode
 	$(CARGO) run -- tui "$(ROOT)"
 
 run-tui-release: ## Open the TUI on ROOT in release mode
 	$(CARGO) run --release -- tui "$(ROOT)"
+
+run-tui-no-cache: ## Open the TUI on ROOT without the persistent cache
+	$(CARGO) run -- tui "$(ROOT)" --no-cache
 
 profile-scan: ## Scan ROOT with the profiling profile
 	$(CARGO) run --profile profiling -- scan "$(ROOT)"

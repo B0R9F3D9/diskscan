@@ -41,12 +41,12 @@ pub struct DirNode {
     pub alloc: u64,
     /// Logical bytes in this directory's subtree after rollup.
     pub logical: u64,
-    parent: DirId,
-    name_off: u32,
+    pub(crate) parent: DirId,
+    pub(crate) name_off: u32,
     /// Number of non-directory entries in this directory's subtree.
     pub files: u32,
-    name_len: u16,
-    flags: u16,
+    pub(crate) name_len: u16,
+    pub(crate) flags: u16,
 }
 
 const _: () = assert!(size_of::<DirNode>() == 32);
@@ -127,12 +127,12 @@ impl Arena {
 
 /// An immutable scanned tree.
 pub struct DirTree {
-    nodes: Vec<DirNode>,
-    names: Vec<u8>,
-    children: Vec<DirId>,
-    child_offsets: Vec<u32>,
-    root: DirId,
-    root_path: PathBuf,
+    pub(crate) nodes: Vec<DirNode>,
+    pub(crate) names: Vec<u8>,
+    pub(crate) children: Vec<DirId>,
+    pub(crate) child_offsets: Vec<u32>,
+    pub(crate) root: DirId,
+    pub(crate) root_path: PathBuf,
 }
 
 impl fmt::Debug for DirTree {

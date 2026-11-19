@@ -329,8 +329,67 @@ fn effective_soft_limit(limit: libc::rlim_t) -> usize {
     }
 }
 
+/// Reads the volume UUID (`ATTR_VOL_UUID`) for `path`.
+///
+/// # Errors
+///
+/// Returns an error if `getattrlist(2)` fails or the volume reports an
+/// all-zero UUID.
+pub(crate) fn volume_uuid(path: &Path) -> io::Result<[u8; 16]> {
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+    let mut attrlist = libc::attrlist {
+        bitmapcount: 5,
+        reserved: 0,
+        commonattr: 0,
+        volattr: libc::ATTR_VOL_INFO | libc::ATTR_VOL_UUID,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    // `uuid_t` is 16 bytes; the buffer is word-aligned for getattrlist(2).
+    let mut buf = [0_u32; 4];
+    // SAFETY: `c_path` is a valid NUL-terminated path, `attrlist` is
+    // initialized, and `buf` is valid for `size_of_val(&buf)` bytes.
+    let ret = unsafe {
+        libc::getattrlist(
+            c_path.as_ptr(),
+            (&raw mut attrlist).cast::<libc::c_void>(),
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            std::mem::size_of_val(&buf),
+            0,
+        )
+    };
+    if ret != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let mut uuid = [0_u8; 16];
+    for (index, word) in buf.iter().enumerate() {
+        uuid[index * 4..index * 4 + 4].copy_from_slice(&word.to_ne_bytes());
+    }
+    if uuid == [0_u8; 16] {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "volume UUID is unavailable",
+        ));
+    }
+    Ok(uuid)
+}
+
 /// Soft limit for concurrently open directory descriptors.
 #[must_use]
 pub(crate) fn fd_budget(soft_limit: usize) -> usize {
     (soft_limit / 2).clamp(64, 4096)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn volume_uuid_is_available() {
+        let uuid = volume_uuid(Path::new("/")).expect("root volume UUID");
+        assert_ne!(uuid, [0_u8; 16]);
+    }
 }

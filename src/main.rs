@@ -8,8 +8,9 @@ use std::sync::atomic::AtomicBool;
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
 
+use diskscan::cache::{CacheOptions, CacheState, scan_cached};
 use diskscan::report::{self, ReportOptions};
-use diskscan::scan::{ScanOptions, scan};
+use diskscan::scan::ScanOptions;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -59,6 +60,15 @@ struct ScanArgs {
     /// Print one machine-friendly summary line.
     #[arg(long, conflicts_with = "json")]
     quiet: bool,
+    /// Use the persistent, FSEvents-validated scan cache.
+    #[arg(long)]
+    cache: bool,
+    /// Ignore the cache and rescan; implies --cache.
+    #[arg(long)]
+    refresh: bool,
+    /// Override the cache directory.
+    #[arg(long, value_name = "DIR")]
+    cache_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -66,6 +76,15 @@ struct TuiArgs {
     /// Directory to open.
     #[arg(default_value = ".")]
     path: PathBuf,
+    /// Rebuild the cache even if it is fresh.
+    #[arg(long, conflicts_with = "no_cache")]
+    refresh: bool,
+    /// Disable the persistent cache.
+    #[arg(long)]
+    no_cache: bool,
+    /// Override the cache directory.
+    #[arg(long, value_name = "DIR")]
+    cache_dir: Option<PathBuf>,
 }
 
 fn main() -> Result<()> {
@@ -83,12 +102,32 @@ fn run_scan(args: ScanArgs) -> Result<()> {
     options.max_depth = args.max_depth;
     options.cancel = Arc::new(AtomicBool::new(false));
 
-    let result = scan(&options)?;
+    let cache = CacheOptions {
+        enabled: args.cache || args.refresh || args.cache_dir.is_some(),
+        refresh: args.refresh,
+        dir: args.cache_dir,
+    };
+    let cached = scan_cached(&options, &cache)?;
+
+    if !args.quiet {
+        if let Some(warning) = &cached.warning {
+            eprintln!("diskscan: warning: {warning}");
+        }
+        match cached.state {
+            CacheState::Disabled => {}
+            CacheState::Hit => eprintln!("Cache: hit"),
+            CacheState::Refreshed(reason) => {
+                eprintln!("Cache: refreshed ({})", reason.label());
+            }
+        }
+    }
+
+    let result = &cached.result;
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
 
     if args.json {
-        report::write_json(&mut out, &result)?;
+        report::write_json(&mut out, result)?;
     } else {
         let report_options = ReportOptions {
             depth: args.depth,
@@ -96,7 +135,7 @@ fn run_scan(args: ScanArgs) -> Result<()> {
             apparent: args.apparent,
             quiet: args.quiet,
         };
-        report::write_text(&mut out, &result, &report_options)?;
+        report::write_text(&mut out, result, &report_options)?;
     }
 
     out.flush()?;
@@ -104,5 +143,10 @@ fn run_scan(args: ScanArgs) -> Result<()> {
 }
 
 fn run_tui(args: TuiArgs) -> Result<()> {
-    tui::run(args.path)
+    let cache = CacheOptions {
+        enabled: !args.no_cache,
+        refresh: args.refresh,
+        dir: args.cache_dir,
+    };
+    tui::run(args.path, cache)
 }

@@ -60,7 +60,7 @@ impl Default for ScanOptions {
 
 /// Final counters for a completed scan. `alloc` and `logical` are the tree
 /// totals after rollup.
-#[derive(Debug, Clone, Copy, Default, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct StatsSnapshot {
     /// Stored directories, including the root.
     pub dirs: u64,
@@ -586,7 +586,7 @@ fn resolve_threads(requested: usize) -> usize {
     }
 }
 
-fn absolute_path(path: &Path) -> Result<PathBuf> {
+pub(crate) fn absolute_path(path: &Path) -> Result<PathBuf> {
     if path.is_absolute() {
         Ok(path.to_path_buf())
     } else {

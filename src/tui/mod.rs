@@ -18,8 +18,9 @@ use crossterm::terminal::{
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
+use diskscan::cache::{CacheOptions, CacheState, CachedScan, scan_cached_with_stats};
 use diskscan::report::format_bytes;
-use diskscan::scan::{ScanOptions, ScanResult, ScanStats, StatsSnapshot, scan_with_stats};
+use diskscan::scan::{ScanOptions, ScanResult, ScanStats, StatsSnapshot};
 use diskscan::sys::DirReader;
 use diskscan::tree::{DirId, DirTree, NodeFlags};
 
@@ -54,7 +55,7 @@ impl Metric {
     }
 }
 
-pub fn run(path: PathBuf) -> Result<()> {
+pub fn run(path: PathBuf, cache: CacheOptions) -> Result<()> {
     install_panic_hook();
     enable_raw_mode().context("cannot enable raw mode")?;
     let _session = Session;
@@ -64,7 +65,7 @@ pub fn run(path: PathBuf) -> Result<()> {
     let mut terminal = Terminal::new(backend).context("cannot initialize terminal")?;
     terminal.clear().context("cannot clear terminal")?;
 
-    let result = run_app(&mut terminal, path);
+    let result = run_app(&mut terminal, path, cache);
     drop(terminal);
     result
 }
@@ -88,7 +89,7 @@ fn install_panic_hook() {
 }
 
 pub(crate) struct ScanJob {
-    rx: Receiver<Result<ScanResult>>,
+    rx: Receiver<Result<CachedScan>>,
     stats: Arc<ScanStats>,
     cancel: Arc<AtomicBool>,
     started: Instant,
@@ -96,7 +97,7 @@ pub(crate) struct ScanJob {
 }
 
 impl ScanJob {
-    fn start(root: PathBuf) -> Self {
+    fn start(root: PathBuf, cache: CacheOptions, refresh: bool) -> Self {
         let stats = Arc::new(ScanStats::default());
         let cancel = Arc::new(AtomicBool::new(false));
         let options = ScanOptions {
@@ -106,11 +107,13 @@ impl ScanJob {
             max_depth: 2048,
             cancel: Arc::clone(&cancel),
         };
+        let cache = CacheOptions { refresh, ..cache };
         let stats_for_thread = Arc::clone(&stats);
         let (tx, rx) = mpsc::channel();
 
         std::thread::spawn(move || {
-            let _ = tx.send(scan_with_stats(&options, stats_for_thread));
+            let result = scan_cached_with_stats(&options, &cache, stats_for_thread);
+            let _ = tx.send(result);
         });
 
         Self {
@@ -122,7 +125,7 @@ impl ScanJob {
         }
     }
 
-    fn poll(&self) -> Option<Result<ScanResult>> {
+    fn poll(&self) -> Option<Result<CachedScan>> {
         match self.rx.try_recv() {
             Ok(result) => Some(result),
             Err(TryRecvError::Empty) => None,
@@ -157,7 +160,12 @@ pub(crate) struct App {
 }
 
 impl App {
-    fn new(result: ScanResult, metric: Metric) -> Result<Self> {
+    fn new(cached: CachedScan, metric: Metric) -> Result<Self> {
+        let CachedScan {
+            result,
+            state,
+            warning,
+        } = cached;
         let ScanResult {
             tree,
             stats,
@@ -186,6 +194,16 @@ impl App {
                 "{} directories were not readable; grant Full Disk Access for a complete scan",
                 app.stats.perm_denied
             ));
+        } else if let Some(warning) = warning {
+            app.status = Some(warning);
+        } else {
+            app.status = match state {
+                CacheState::Disabled => None,
+                CacheState::Hit => Some("loaded from cache (FSEvents clean)".to_owned()),
+                CacheState::Refreshed(reason) => {
+                    Some(format!("cache refreshed: {}", reason.label()))
+                }
+            };
         }
         Ok(app)
     }
@@ -305,8 +323,12 @@ impl App {
     }
 }
 
-fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, path: PathBuf) -> Result<()> {
-    let mut job = Some(ScanJob::start(path));
+fn run_app(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    path: PathBuf,
+    cache: CacheOptions,
+) -> Result<()> {
+    let mut job = Some(ScanJob::start(path, cache.clone(), cache.refresh));
     let mut app: Option<App> = None;
 
     loop {
@@ -374,7 +396,7 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, path: PathBuf)
         }
 
         if let Some(root) = rescan {
-            job = Some(ScanJob::start(root));
+            job = Some(ScanJob::start(root, cache.clone(), true));
             app = None;
         }
     }
