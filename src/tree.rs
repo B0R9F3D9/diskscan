@@ -1,6 +1,6 @@
 //! Flat directory tree optimized for low memory use.
 //!
-//! Only directories are stored. A node is exactly 32 bytes; names live in a
+//! Only directories are stored. A node is exactly 40 bytes; names live in a
 //! contiguous byte slab. Children are materialized as a CSR index after the
 //! scan, which makes the tree cheap to render and to serialize.
 
