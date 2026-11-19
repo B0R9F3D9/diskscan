@@ -1,0 +1,181 @@
+# diskscan
+
+A read-only, fast APFS disk-usage scanner for macOS.
+
+`diskscan` walks a directory tree with `getattrlistbulk(2)` and a `rayon`
+work-stealing pool. Only directories are kept in memory: a directory node is
+32 bytes, and file lists are read on demand when you open a folder in the TUI.
+
+## Build
+
+```bash
+cargo build --release
+./target/release/diskscan scan ~
+./target/release/diskscan tui ~
+```
+
+Requires macOS. Tested on macOS 27.2.1 / arm64; the code is macOS-only.
+
+## Why it is fast
+
+- `getattrlistbulk(2)` returns names, types, sizes, inode numbers, link counts,
+  and mount status for whole batches of directory entries in one syscall.
+- One `openat(2)` per directory, no per-file `stat(2)`.
+- `rayon` parallelizes sibling directories; linear chains stay on one thread
+  and close the parent descriptor before descending.
+- A 128 KiB per-thread buffer; all parsing is zero-copy and 4-byte aligned.
+- Hard links are deduplicated by `(dev, file_id)` only when `link_count > 1`.
+
+## Usage
+
+```text
+diskscan scan [OPTIONS] [PATH]
+diskscan tui [PATH]
+```
+
+Useful scan options:
+
+```text
+--json            versioned NDJSON (one metadata record + one record per dir)
+--threads N       worker count; default min(available_parallelism, 8)
+--cross-mounts    descend into mount points (autofs triggers are never entered)
+--depth N         text output depth (default 2)
+--top N           children shown per directory (default 20)
+--apparent        rank/show logical bytes instead of allocated bytes
+--quiet           one tab-separated summary line
+--max-depth N     traversal depth limit (default 2048)
+```
+
+Examples:
+
+```bash
+# du-compatible allocated bytes
+target/release/diskscan scan ~/Downloads
+
+# logical sizes, top 30 per directory
+target/release/diskscan scan ~/Library --apparent --top 30
+
+# machine-readable stream
+target/release/diskscan scan /System/Volumes/Data --json > data.ndjson
+```
+
+The `--quiet` line is:
+
+```text
+alloc_bytes  logical_bytes  dirs  files  errors  elapsed_ms
+```
+
+Text and NDJSON output contain directories only. Files are shown in the TUI
+on demand and are included in the per-directory totals and file counts.
+
+## TUI keys
+
+```text
+↑/↓, j/k        move
+PgUp/PgDn       page
+Home/End, g/G   first/last
+Enter, l, →     open directory
+Backspace, h, ← parent
+s               allocated / logical
+r               re-read the current directory's files
+R               rescan the whole tree
+q, Esc          quit
+```
+
+The TUI is read-only. It never opens files; only directories are opened, and
+mount points/autofs triggers are blocked from navigation.
+
+## Full Disk Access
+
+macOS protects many paths with TCC (`~/Library/Mail`, `~/Library/Safari`,
+parts of `/Library`, etc.). Without Full Disk Access, those directories return
+`EPERM` and are counted as errors. The scanner continues and reports:
+
+```text
+Errors: 926   Permission denied: 926
+Hint: grant Full Disk Access to the terminal to include protected directories.
+```
+
+Grant access in **System Settings → Privacy & Security → Full Disk Access** to
+the terminal you run `diskscan` from, then restart the terminal.
+
+## Metrics and correctness notes
+
+These were verified on macOS with APFS:
+
+- **`st_dev` is not a volume boundary.** On current macOS, `/` and
+  `/System/Volumes/Data` can report the same `st_dev` even though they are
+  different APFS volumes in one volume group. `--one-file-system` implemented
+  as `dev_id != root_dev` would silently skip `/Users` or count Data twice.
+  `diskscan` uses `ATTR_DIR_MOUNTSTATUS` instead.
+- **Do not use `du -x /` as a reference.** It can cross into
+  `/System/Volumes/Data` because of the shared `st_dev`. Use
+  `du -skx /System/Volumes/Data` or per-subtree references.
+- Firmlinks (`/Users`, `/Applications`, `/Library`, `/private`, `/opt`,
+  `/Volumes`) are ordinary directories with `SF_FIRMLINK`; they are walked
+  from `/`, while the `/System/Volumes/Data` mount point is recorded as a
+  zero-byte "not scanned" node. No double counting.
+- **Allocated bytes** come from `ATTR_FILE_ALLOCSIZE` (`st_blocks * 512`).
+  They match `du -sk` exactly on ordinary trees.
+- **Directory metadata blocks are not counted.** On APFS, directory
+  `st_blocks` is 0, so `du` parity is preserved. On other filesystems this can
+  undercount directory blocks.
+- **Hard links** are counted once. The tree total matches `du`; per-directory
+  attribution uses the first thread that sees the link, so it can vary between
+  runs on trees with hard links. Use the root total for comparisons.
+- **APFS clones** are not deduplicated. `diskscan` reports `du`-compatible
+  allocated bytes, so two clones each report their full allocated size.
+  `ATTR_CMNEXT_PRIVATESIZE` / `CLONEID` support is a future opt-in mode.
+- **Dataless iCloud files** are counted from metadata and never opened.
+- **Autofs triggers** (`/home`, `/net`, …) are never entered, even with
+  `--cross-mounts`; opening them can block for a long time.
+
+## Measured on an 8 GB M3 (macOS 27.2.1)
+
+| Tree | Entries | Dirs | Wall | Peak RSS |
+|---|---:|---:|---:|---:|
+| `/System/Volumes/Data` (no FDA) | 1.40M files | 243k | ~5–6 s | 20.8–23.6 MB |
+| `/` (no FDA) | 1.72M files | 428k | ~6.8 s | 33.0 MB |
+
+Threads=1 on the Data volume took ~35 s; threads=8 ~5–6 s (about 6×).
+A fresh `du -skx /System/Volumes/Data` comparison was within 0.03%.
+These are warm-cache numbers; cold-cache runs depend on the APFS metadata
+cache and FileVault state. Grant Full Disk Access for complete totals.
+
+## JSON format
+
+The first line is metadata:
+
+```json
+{"type":"meta","version":1,"root":"/Users/me","alloc":123,"logical":120,"dirs":10,"files":42,"errors":0,"perm_denied":0,"skipped_mounts":0,"hardlink_entries":0,"hardlink_dups":0,"dataless":0,"elapsed_ms":12}
+```
+
+Each following line is one directory in preorder:
+
+```json
+{"type":"dir","path":"/Users/me/Downloads","alloc":4096,"logical":3000,"files":3,"flags":0}
+```
+
+`flags` is a bitmask: `1` permission denied, `2` I/O error, `4` mount point
+skipped, `8` autofs trigger skipped, `16` firmlink, `32` depth limit,
+`64` canceled.
+
+## Tests
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test
+cargo doc --no-deps
+```
+
+The integration tests build a temporary tree with a sparse file, a hard link,
+a symlink, and nested directories, then compare `read_dir` with `lstat` and
+the scanner total with `du -sk`.
+
+## Limitations
+
+- No persistent cache / FSEvents incremental updates yet.
+- No APFS clone-aware "space freed on delete" metric yet.
+- No deletion from the TUI (deliberately read-only).
+- macOS only.

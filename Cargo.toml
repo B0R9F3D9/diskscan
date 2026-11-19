@@ -1,0 +1,111 @@
+[package]
+name = "diskscan"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Fast APFS disk usage scanner for macOS"
+license = "MIT"
+
+[lib]
+name = "diskscan"
+path = "src/lib.rs"
+
+[[bin]]
+name = "diskscan"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+bitflags = "2"
+clap = { version = "4.6", features = ["derive"] }
+crossterm = "0.29"
+libc = "0.2"
+ratatui = "0.30"
+rayon = "1.12"
+rustc-hash = "2.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unused_must_use = "deny"
+non_ascii_idents = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "deny", priority = -1 }
+complexity = { level = "deny", priority = -1 }
+perf = { level = "deny", priority = -1 }
+style = { level = "warn", priority = -1 }
+useless_vec = "deny"
+format_push_string = "deny"
+str_to_string = "deny"
+implicit_clone = "deny"
+trivially_copy_pass_by_ref = "deny"
+redundant_closure_for_method_calls = "deny"
+manual_memcpy = "deny"
+dbg_macro = "deny"
+todo = "warn"
+unimplemented = "warn"
+redundant_clone = "deny"
+cloned_instead_of_copied = "deny"
+flat_map_option = "deny"
+inefficient_to_string = "deny"
+large_enum_variant = "warn"
+large_stack_arrays = "deny"
+manual_assert = "warn"
+manual_let_else = "warn"
+unused_self = "warn"
+type_complexity = "allow"
+too_many_arguments = "allow"
+needless_pass_by_value = "allow"
+match_same_arms = "allow"
+match_wildcard_for_single_variants = "allow"
+
+[profile.dev]
+opt-level = 1
+incremental = true
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+incremental = false
+
+[profile.dev.build-override]
+opt-level = 0
+debug = false
+codegen-units = 256
+
+[profile.test]
+inherits = "dev"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+panic = "abort"
+strip = "symbols"
+debug = false
+incremental = false
+
+[profile.bench]
+inherits = "release"
+
+[profile.profiling]
+inherits = "release"
+strip = "none"
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
