@@ -293,6 +293,15 @@ pub(crate) fn read_dir_nofollow(path: &Path) -> io::Result<Vec<DirEntryInfo>> {
 }
 
 fn read_dir_fd(fd: BorrowedFd<'_>) -> io::Result<Vec<DirEntryInfo>> {
+    // `getattrlistbulk` reads from the descriptor's current offset and keeps
+    // returning 0 after EOF. `DirReader::read_root` reuses its anchor
+    // descriptor, so every listing has to rewind first.
+    // SAFETY: `fd` is a valid directory descriptor; `lseek` only changes its
+    // offset.
+    if unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_SET) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
     let mut buf = vec![0_u64; BULK_BUFFER_U64];
     let mut entries = Vec::new();
 
@@ -418,5 +427,22 @@ mod tests {
     fn volume_uuid_is_available() {
         let uuid = volume_uuid(Path::new("/")).expect("root volume UUID");
         assert_ne!(uuid, [0_u8; 16]);
+    }
+
+    #[test]
+    fn dir_reader_can_list_the_root_repeatedly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("file"), b"x").expect("write fixture file");
+        let reader = DirReader::open(dir.path()).expect("open reader");
+
+        let first = reader.read_root().expect("first listing");
+        let second = reader.read_root().expect("second listing");
+        assert_eq!(first.len(), second.len());
+        assert!(
+            second
+                .iter()
+                .any(|entry| entry.name == b"file" && !entry.is_dir()),
+            "second listing lost the file: {second:?}"
+        );
     }
 }

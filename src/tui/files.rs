@@ -127,4 +127,26 @@ mod tests {
         sort_rows(&mut rows, Metric::Logical);
         assert_eq!(rows[0].name, b"file");
     }
+
+    #[test]
+    fn files_survive_metric_toggles() {
+        use diskscan::scan::{ScanOptions, scan};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("file"), b"x").expect("write fixture file");
+        let result = scan(&ScanOptions::new(dir.path())).expect("scan fixture");
+        let reader = DirReader::open(result.tree.root_path()).expect("open reader");
+
+        for metric in [Metric::Alloc, Metric::Logical, Metric::Alloc] {
+            let (rows, status) = build_rows(&result.tree, result.tree.root(), metric, &reader);
+            assert!(
+                status.is_none(),
+                "listing failed under {metric:?}: {status:?}"
+            );
+            assert!(
+                rows.iter().any(|row| !row.is_dir && row.name == b"file"),
+                "file disappeared under {metric:?}"
+            );
+        }
+    }
 }
