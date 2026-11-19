@@ -4,7 +4,8 @@ A read-only, fast APFS disk-usage scanner for macOS.
 
 `diskscan` walks a directory tree with `getattrlistbulk(2)` and a `rayon`
 work-stealing pool. Only directories are kept in memory: a directory node is
-32 bytes, and file lists are read on demand when you open a folder in the TUI.
+40 bytes (including the clone-aware private size), and file lists are read on
+demand when you open a folder in the TUI.
 
 ## Build
 
@@ -70,6 +71,7 @@ Useful scan options:
 --depth N         text output depth (default 2)
 --top N           children shown per directory (default 20)
 --apparent        rank/show logical bytes instead of allocated bytes
+--private         rank/show private bytes (freed on delete) instead
 --quiet           one tab-separated summary line
 --max-depth N     traversal depth limit (default 2048)
 --cache           persistent, FSEvents-validated cache
@@ -86,6 +88,9 @@ target/release/diskscan scan ~/Downloads
 # logical sizes, top 30 per directory
 target/release/diskscan scan ~/Library --apparent --top 30
 
+# clone-aware space that deleting entries would free
+target/release/diskscan scan ~/Downloads --private
+
 # machine-readable stream
 target/release/diskscan scan /System/Volumes/Data --json > data.ndjson
 ```
@@ -96,8 +101,16 @@ The `--quiet` line is:
 alloc_bytes  logical_bytes  dirs  files  errors  elapsed_ms
 ```
 
+With `--private` it gains a third size column:
+
+```text
+alloc_bytes  logical_bytes  private_bytes  dirs  files  errors  elapsed_ms
+```
+
 Text and NDJSON output contain directories only. Files are shown in the TUI
 on demand and are included in the per-directory totals and file counts.
+NDJSON metadata always includes `clone_aware`; when `--private` is enabled,
+metadata and directory records also include `private` (format version 2).
 
 ## TUI keys
 
@@ -107,7 +120,7 @@ PgUp/PgDn       page
 Home/End, g/G   first/last
 Enter, l, →     open directory
 Backspace, h, ← parent
-s               allocated / logical
+s               cycle allocated / logical (and private with --private)
 r               re-read the current directory's files
 R               rescan the whole tree and refresh the cache
 q, Esc          quit
@@ -116,7 +129,9 @@ q, Esc          quit
 The TUI is read-only. It never opens files; only directories are opened, and
 mount points/autofs triggers are blocked from navigation. It uses the
 persistent cache by default; pass `--no-cache`, `--refresh`, or `--cache-dir`
-to change that behaviour.
+to change that behaviour. Pass `--private` to enable clone-aware accounting
+and the third `s` metric; the scan is slower because it requests
+`ATTR_CMNEXT_PRIVATESIZE`.
 
 ## Persistent cache
 
@@ -188,6 +203,8 @@ Notes:
 
 - `--cross-mounts` disables the cache: one FSEvents stream cannot observe all
   devices that such a scan enters.
+- `--private` uses a separate cache entry: clone-aware and ordinary trees have
+  different counters.
 - Incremental updates need a tree without duplicate hard links. `/` and Cargo
   `target` trees often contain duplicates, so they fall back to a full scan
   when something changes.
@@ -236,9 +253,15 @@ These were verified on macOS with APFS:
 - **Hard links** are counted once. The tree total matches `du`; per-directory
   attribution uses the first thread that sees the link, so it can vary between
   runs on trees with hard links. Use the root total for comparisons.
-- **APFS clones** are not deduplicated. `diskscan` reports `du`-compatible
-  allocated bytes, so two clones each report their full allocated size.
-  `ATTR_CMNEXT_PRIVATESIZE` / `CLONEID` support is a future opt-in mode.
+- **APFS clones** are not deduplicated in the allocated metric: `diskscan`
+  reports `du`-compatible bytes, so two clones each report their full
+  allocated size. The clone-aware **private** metric uses
+  `ATTR_CMNEXT_PRIVATESIZE`: it reports bytes that would be freed immediately
+  if a file were deleted, excluding blocks trapped in clones or snapshots.
+  For two pure clones, neither reports the shared blocks until the other is
+  deleted. Consequently, the private total of a directory containing both
+  clones is a conservative lower bound for deleting the whole directory.
+  Volumes without clone support fall back to private = allocated.
 - **Dataless iCloud files** are counted from metadata and never opened.
 - **Autofs triggers** (`/home`, `/net`, …) are never entered, even with
   `--cross-mounts`; opening them can block for a long time.
@@ -247,8 +270,10 @@ These were verified on macOS with APFS:
 
 | Tree | Entries | Dirs | Wall | Peak RSS |
 |---|---:|---:|---:|---:|
-| `/System/Volumes/Data` (no FDA) | 1.40M files | 243k | ~5–6 s | 20.8–23.6 MB |
-| `/` (no FDA) | 1.72M files | 428k | ~6.8 s | 33.0 MB |
+| `/System/Volumes/Data` (no FDA) | 1.43M files | 250k | ~5.7 s | 22.1 MB |
+| `/System/Volumes/Data` with `--private` | 1.43M files | 250k | ~8.9 s | 23.0 MB |
+| `/` (no FDA) | 1.76M files | 437k | ~7.4 s | 36.6 MB |
+| `/` with `--private` | 1.76M files | 437k | ~11.0 s | 37.2 MB |
 
 Threads=1 on the Data volume took ~35 s; threads=8 ~5–6 s (about 6×).
 A fresh `du -skx /System/Volumes/Data` comparison was within 0.03%.
@@ -334,18 +359,18 @@ the scanner total with `du -sk`. Cache tests cover binary roundtrips,
 corruption rejection, FSEvents replay, and a clean cache hit. Incremental
 update tests compare every directory's totals with a fresh scan after file
 changes, new/removed/renamed directories, type changes, depth limits, and
-hard-link fallbacks.
+hard-link fallbacks. A clone test verifies that shared extents are not
+reported as private space until the other clone is deleted.
 
 ## Roadmap
 
 Completed: FFI/parser, parallel scanner, compact directory tree, text/NDJSON
 CLI, TUI, Criterion benchmarks, the persistent cache with FSEvents replay,
-and incremental subtree updates with hardlink-safe fallback.
+incremental subtree updates with hardlink-safe fallback, and clone-aware
+private-size accounting.
 
 Remaining:
 
-- **Phase 6** — APFS clone-aware accounting via `ATTR_CMNEXT_PRIVATESIZE` /
-  `CLONEID`.
 - Top-N files in CLI output.
 - Packaging: universal binary/Homebrew, signing/notarization.
 
@@ -359,6 +384,10 @@ Remaining:
   event; run with `--refresh` after changing permissions.
 - The `dataless` and `hardlink` counters are not recomputed by incremental
   updates.
-- No APFS clone-aware "space freed on delete" metric yet.
+- The private metric attributes shared clone blocks to no single file; a
+  directory's private total is a conservative lower bound when clones exist
+  inside it.
+- `--private` is opt-in because `ATTR_CMNEXT_PRIVATESIZE` makes full scans
+  roughly 50% slower; ordinary scans do not request it.
 - No deletion from the TUI (deliberately read-only).
 - macOS only.

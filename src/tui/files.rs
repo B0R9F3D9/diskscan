@@ -12,6 +12,7 @@ pub(crate) struct Row {
     pub(crate) name: Vec<u8>,
     pub(crate) alloc: u64,
     pub(crate) logical: u64,
+    pub(crate) private: u64,
     pub(crate) is_dir: bool,
     pub(crate) node_flags: NodeFlags,
     pub(crate) dataless: bool,
@@ -19,7 +20,7 @@ pub(crate) struct Row {
 
 impl Row {
     pub(crate) fn value(&self, metric: Metric) -> u64 {
-        metric.value(self.alloc, self.logical)
+        metric.value(self.alloc, self.logical, self.private)
     }
 
     pub(crate) fn name_os(&self) -> &OsStr {
@@ -49,6 +50,7 @@ pub(crate) fn build_rows(
             name: tree.name(child).to_vec(),
             alloc: node.alloc,
             logical: node.logical,
+            private: node.private,
             is_dir: true,
             node_flags: node.flags(),
             dataless: false,
@@ -68,6 +70,7 @@ pub(crate) fn build_rows(
                     name: entry.name,
                     alloc: entry.alloc,
                     logical: entry.logical,
+                    private: entry.private,
                     is_dir: false,
                     node_flags: NodeFlags::empty(),
                     dataless,
@@ -106,6 +109,7 @@ mod tests {
                 name: b"file".to_vec(),
                 alloc: 1,
                 logical: 100,
+                private: 200,
                 is_dir: false,
                 node_flags: NodeFlags::empty(),
                 dataless: false,
@@ -115,6 +119,7 @@ mod tests {
                 name: b"dir".to_vec(),
                 alloc: 50,
                 logical: 2,
+                private: 5,
                 is_dir: true,
                 node_flags: NodeFlags::empty(),
                 dataless: false,
@@ -125,6 +130,9 @@ mod tests {
         assert_eq!(rows[0].name, b"dir");
 
         sort_rows(&mut rows, Metric::Logical);
+        assert_eq!(rows[0].name, b"file");
+
+        sort_rows(&mut rows, Metric::Private);
         assert_eq!(rows[0].name, b"file");
     }
 
@@ -137,7 +145,12 @@ mod tests {
         let result = scan(&ScanOptions::new(dir.path())).expect("scan fixture");
         let reader = DirReader::open(result.tree.root_path()).expect("open reader");
 
-        for metric in [Metric::Alloc, Metric::Logical, Metric::Alloc] {
+        for metric in [
+            Metric::Alloc,
+            Metric::Logical,
+            Metric::Private,
+            Metric::Alloc,
+        ] {
             let (rows, status) = build_rows(&result.tree, result.tree.root(), metric, &reader);
             assert!(
                 status.is_none(),

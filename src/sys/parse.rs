@@ -25,6 +25,7 @@ pub(crate) struct Entry<'a> {
     pub(crate) link_count: u32,
     pub(crate) alloc: u64,
     pub(crate) logical: u64,
+    pub(crate) private: u64,
 }
 
 struct Cursor<'a> {
@@ -144,6 +145,14 @@ fn decode_entry<'a>(entry: &'a [u8]) -> Option<Entry<'a>> {
     } else {
         0
     };
+    // Common extended attributes follow the file attributes. Volumes without
+    // clone support do not return the bit; deleting a file there frees all of
+    // its allocated blocks, so use `alloc` as the private size.
+    let private = if returned.forkattr & libc::ATTR_CMNEXT_PRIVATESIZE != 0 {
+        cursor.take::<i64>()?.max(0) as u64
+    } else {
+        alloc
+    };
 
     Some(Entry {
         name,
@@ -155,6 +164,7 @@ fn decode_entry<'a>(entry: &'a [u8]) -> Option<Entry<'a>> {
         link_count,
         alloc,
         logical,
+        private,
     })
 }
 
@@ -200,7 +210,7 @@ mod tests {
     use crate::bench_support::{EntryKind, EntrySpec, encode_record, to_words};
     use crate::sys::{VDIR, VREG};
 
-    type ParsedEntry = (Vec<u8>, i32, u32, u32, u64, u32, u32, u64, u64);
+    type ParsedEntry = (Vec<u8>, i32, u32, u32, u64, u32, u32, u64, u64, u64);
 
     fn parse_one(spec: &EntrySpec<'_>) -> Option<ParsedEntry> {
         let bytes = encode_record(spec);
@@ -217,6 +227,7 @@ mod tests {
                 entry.link_count,
                 entry.alloc,
                 entry.logical,
+                entry.private,
             ));
         });
         result
@@ -234,6 +245,7 @@ mod tests {
             link_count: 1,
             alloc: 4096,
             logical: 123,
+            private: 2048,
         }
     }
 
@@ -250,6 +262,7 @@ mod tests {
         assert_eq!(parsed.6, 1);
         assert_eq!(parsed.7, 4096);
         assert_eq!(parsed.8, 123);
+        assert_eq!(parsed.9, 2048);
     }
 
     #[test]
@@ -264,6 +277,7 @@ mod tests {
         assert_eq!(parsed.2, VDIR);
         assert_eq!(parsed.5, 1);
         assert_eq!(parsed.7, 0);
+        assert_eq!(parsed.9, 0);
     }
 
     #[test]

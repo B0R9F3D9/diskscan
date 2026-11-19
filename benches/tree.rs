@@ -70,6 +70,7 @@ fn bench_reports(c: &mut Criterion) {
         depth: 4,
         top: 20,
         apparent: false,
+        private: false,
         quiet: false,
     };
     group.bench_function("text", |b| {

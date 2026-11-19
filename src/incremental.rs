@@ -150,6 +150,7 @@ pub(crate) fn apply(
 struct Local {
     alloc: u64,
     logical: u64,
+    private: u64,
     files: u32,
 }
 
@@ -210,11 +211,13 @@ impl Update<'_> {
         let node = *self.tree.node(id);
         let mut alloc = 0_u64;
         let mut logical = 0_u64;
+        let mut private = 0_u64;
         let mut files = 0_u32;
         for &child in self.tree.children(id) {
             let child = self.tree.node(child);
             alloc = alloc.saturating_add(child.alloc);
             logical = logical.saturating_add(child.logical);
+            private = private.saturating_add(child.private);
             files = files.saturating_add(child.files);
         }
         self.locals.insert(
@@ -222,6 +225,7 @@ impl Update<'_> {
             Local {
                 alloc: node.alloc.saturating_sub(alloc),
                 logical: node.logical.saturating_sub(logical),
+                private: node.private.saturating_sub(private),
                 files: node.files.saturating_sub(files),
             },
         );
@@ -237,7 +241,7 @@ impl Update<'_> {
 
     fn refresh(&mut self, id: DirId, depth: u32) -> Refresh {
         let path = self.tree.path(id);
-        let entries = match sys::read_dir_nofollow(&path) {
+        let entries = match sys::read_dir_nofollow(&path, self.options.clone_aware) {
             Ok(entries) => entries,
             Err(error)
                 if matches!(
@@ -331,6 +335,9 @@ impl Update<'_> {
                 }
                 local.alloc = local.alloc.saturating_add(entry.alloc);
                 local.logical = local.logical.saturating_add(entry.logical);
+                if self.options.clone_aware {
+                    local.private = local.private.saturating_add(entry.private);
+                }
             }
         }
 
@@ -394,7 +401,7 @@ impl Update<'_> {
         }
 
         let id = self.append_node(parent, &entry.name, flags);
-        let entries = match sys::read_dir_nofollow(&path) {
+        let entries = match sys::read_dir_nofollow(&path, self.options.clone_aware) {
             Ok(entries) => entries,
             Err(error) => {
                 let mut node_flags = self.tree.node(id).flags();
@@ -429,6 +436,7 @@ impl Update<'_> {
                 let child = *self.tree.node(child);
                 local.alloc = local.alloc.saturating_add(child.alloc);
                 local.logical = local.logical.saturating_add(child.logical);
+                local.private = local.private.saturating_add(child.private);
                 local.files = local.files.saturating_add(child.files);
             } else {
                 local.files = local.files.saturating_add(1);
@@ -438,6 +446,9 @@ impl Update<'_> {
                 }
                 local.alloc = local.alloc.saturating_add(entry.alloc);
                 local.logical = local.logical.saturating_add(entry.logical);
+                if self.options.clone_aware {
+                    local.private = local.private.saturating_add(entry.private);
+                }
             }
         }
 
@@ -445,6 +456,7 @@ impl Update<'_> {
         let node = &mut self.tree.nodes[id as usize];
         node.alloc = local.alloc;
         node.logical = local.logical;
+        node.private = local.private;
         node.files = local.files;
         node.flags = flags.bits();
         Some(id)
@@ -474,6 +486,7 @@ impl Update<'_> {
         self.tree.nodes.push(DirNode {
             alloc: 0,
             logical: 0,
+            private: 0,
             parent,
             name_off,
             files: 0,
@@ -522,6 +535,7 @@ impl Update<'_> {
             let children = self.children_of(id).to_vec();
             let mut alloc = local.alloc;
             let mut logical = local.logical;
+            let mut private = local.private;
             let mut files = local.files;
             for child in children {
                 if self.dead.get(child as usize).copied().unwrap_or(true) {
@@ -530,11 +544,13 @@ impl Update<'_> {
                 let node = self.tree.node(child);
                 alloc = alloc.saturating_add(node.alloc);
                 logical = logical.saturating_add(node.logical);
+                private = private.saturating_add(node.private);
                 files = files.saturating_add(node.files);
             }
             let node = &mut self.tree.nodes[id as usize];
             node.alloc = alloc;
             node.logical = logical;
+            node.private = private;
             node.files = files;
         }
     }
@@ -572,6 +588,7 @@ impl Update<'_> {
             new_nodes.push(DirNode {
                 alloc: node.alloc,
                 logical: node.logical,
+                private: node.private,
                 parent,
                 name_off,
                 files: node.files,
@@ -603,6 +620,7 @@ impl Update<'_> {
         stats.files = u64::from(self.tree.total_files());
         stats.alloc = self.tree.total_alloc();
         stats.logical = self.tree.total_logical();
+        stats.private = self.tree.total_private();
 
         let mut errors = 0_u64;
         let mut perm_denied = 0_u64;
@@ -737,11 +755,14 @@ mod tests {
         (result.tree, result.stats)
     }
 
-    fn layout(tree: &DirTree) -> HashMap<PathBuf, (u64, u64, u32)> {
+    fn layout(tree: &DirTree) -> HashMap<PathBuf, (u64, u64, u64, u32)> {
         let mut map = HashMap::new();
         tree.for_each_preorder(|id| {
             let node = tree.node(id);
-            map.insert(tree.path(id), (node.alloc, node.logical, node.files));
+            map.insert(
+                tree.path(id),
+                (node.alloc, node.logical, node.private, node.files),
+            );
         });
         map
     }
@@ -807,6 +828,7 @@ mod tests {
         let (fresh, _) = build(&root);
         assert_eq!(after, layout(&fresh));
         assert_eq!(applied.stats.alloc, fresh.total_alloc());
+        assert_eq!(applied.stats.private, fresh.total_private());
         assert_eq!(applied.stats.files, u64::from(fresh.total_files()));
     }
 
@@ -944,6 +966,36 @@ mod tests {
             &options,
         );
         assert_eq!(result.err(), Some(Fallback::Hardlinks));
+    }
+
+    #[test]
+    fn clone_aware_update_tracks_private_bytes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = fs::canonicalize(dir.path()).expect("canonicalize");
+        write(&root, "a/file.bin", 1_000);
+        write(&root, "b/file.bin", 2_000);
+
+        let mut options = ScanOptions::new(&root);
+        options.clone_aware = true;
+        let result = scan(&options).expect("scan fixture");
+        let mut tree = result.tree;
+        let stats = result.stats;
+        assert_eq!(tree.total_private(), tree.total_alloc());
+
+        write(&root, "a/file.bin", 40_000);
+        let applied = apply(
+            &mut tree,
+            &stats,
+            &root,
+            &[root.join("a/file.bin")],
+            &options,
+        )
+        .expect("incremental update");
+        assert_eq!(applied.stats.private, applied.stats.alloc);
+
+        let fresh = scan(&options).expect("fresh scan");
+        assert_eq!(layout(&tree), layout(&fresh.tree));
+        assert_eq!(applied.stats.private, fresh.tree.total_private());
     }
 
     #[test]

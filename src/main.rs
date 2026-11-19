@@ -57,6 +57,9 @@ struct ScanArgs {
     /// Rank/show logical bytes in text output.
     #[arg(long)]
     apparent: bool,
+    /// Rank/show private bytes (freed on delete) in text output.
+    #[arg(long, conflicts_with = "apparent")]
+    private: bool,
     /// Print one machine-friendly summary line.
     #[arg(long, conflicts_with = "json")]
     quiet: bool,
@@ -85,6 +88,10 @@ struct TuiArgs {
     /// Override the cache directory.
     #[arg(long, value_name = "DIR")]
     cache_dir: Option<PathBuf>,
+    /// Enable clone-aware private-size accounting (slower) and the third
+    /// metric in the viewer.
+    #[arg(long)]
+    private: bool,
 }
 
 fn main() -> Result<()> {
@@ -99,6 +106,7 @@ fn run_scan(args: ScanArgs) -> Result<()> {
     let mut options = ScanOptions::new(args.path);
     options.threads = args.threads.unwrap_or(0);
     options.cross_mounts = args.cross_mounts;
+    options.clone_aware = args.private;
     options.max_depth = args.max_depth;
     options.cancel = Arc::new(AtomicBool::new(false));
 
@@ -136,6 +144,7 @@ fn run_scan(args: ScanArgs) -> Result<()> {
             depth: args.depth,
             top: args.top,
             apparent: args.apparent,
+            private: args.private,
             quiet: args.quiet,
         };
         report::write_text(&mut out, result, &report_options)?;
@@ -151,5 +160,5 @@ fn run_tui(args: TuiArgs) -> Result<()> {
         refresh: args.refresh,
         dir: args.cache_dir,
     };
-    tui::run(args.path, cache)
+    tui::run(args.path, cache, args.private)
 }

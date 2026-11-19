@@ -43,6 +43,8 @@ pub struct EntrySpec<'a> {
     pub alloc: u64,
     /// `ATTR_FILE_DATALENGTH`.
     pub logical: u64,
+    /// `ATTR_CMNEXT_PRIVATESIZE`.
+    pub private: u64,
 }
 
 impl<'a> EntrySpec<'a> {
@@ -60,6 +62,7 @@ impl<'a> EntrySpec<'a> {
             link_count: 1,
             alloc,
             logical,
+            private: alloc,
         }
     }
 
@@ -77,6 +80,7 @@ impl<'a> EntrySpec<'a> {
             link_count: 1,
             alloc: 0,
             logical: 0,
+            private: 0,
         }
     }
 }
@@ -119,6 +123,11 @@ pub fn encode_record(spec: &EntrySpec<'_>) -> Vec<u8> {
     } else {
         0
     };
+    let forkattr = if spec.kind == EntryKind::File {
+        libc::ATTR_CMNEXT_PRIVATESIZE
+    } else {
+        0
+    };
 
     // entry_len placeholder
     out.extend_from_slice(&[0_u8; 4]);
@@ -127,7 +136,7 @@ pub fn encode_record(spec: &EntrySpec<'_>) -> Vec<u8> {
     push_u32(&mut out, 0);
     push_u32(&mut out, dirattr);
     push_u32(&mut out, fileattr);
-    push_u32(&mut out, 0);
+    push_u32(&mut out, forkattr);
     // ATTR_CMN_ERROR
     push_u32(&mut out, spec.error);
     // ATTR_CMN_NAME placeholder (attrreference_t)
@@ -153,6 +162,10 @@ pub fn encode_record(spec: &EntrySpec<'_>) -> Vec<u8> {
         push_u32(&mut out, spec.link_count);
         push_i64(&mut out, spec.alloc as i64);
         push_i64(&mut out, spec.logical as i64);
+    }
+    // forkattr (CMNEXT)
+    if spec.kind == EntryKind::File {
+        push_i64(&mut out, spec.private as i64);
     }
 
     let name_pos = out.len();
@@ -244,6 +257,8 @@ pub struct ParseSummary {
     pub alloc: u64,
     /// Sum of logical bytes.
     pub logical: u64,
+    /// Sum of private bytes.
+    pub private: u64,
     /// Sum of name lengths.
     pub name_bytes: u64,
     /// XOR of file ids.
@@ -258,6 +273,7 @@ pub fn parse_bulk(words: &[u64], count: usize) -> ParseSummary {
         summary.entries = summary.entries.wrapping_add(1);
         summary.alloc = summary.alloc.wrapping_add(entry.alloc);
         summary.logical = summary.logical.wrapping_add(entry.logical);
+        summary.private = summary.private.wrapping_add(entry.private);
         summary.name_bytes = summary
             .name_bytes
             .wrapping_add(entry.name.to_bytes().len() as u64);
@@ -272,7 +288,7 @@ fn build_tree(dirs: usize) -> DirTree {
     assert!(dirs > 0, "tree fixture needs at least a root");
 
     let mut arena = Arena::new();
-    let root = arena.reserve(NO_PARENT, b"", 0, 0, 0, NodeFlags::empty());
+    let root = arena.reserve(NO_PARENT, b"", 0, 0, 0, 0, NodeFlags::empty());
     let mut ids = Vec::with_capacity(dirs);
     ids.push(root);
 
@@ -281,12 +297,14 @@ fn build_tree(dirs: usize) -> DirTree {
         let name = format!("dir-{index:06}");
         let alloc = 4096 * (1 + (index % 97) as u64);
         let logical = alloc / 2;
+        let private = alloc / 3;
         let files = u32::try_from(index % 31).unwrap_or(0);
         let id = arena.reserve(
             parent,
             name.as_bytes(),
             alloc,
             logical,
+            private,
             files,
             NodeFlags::empty(),
         );
@@ -324,11 +342,13 @@ pub fn scan_result_fixture(dirs: usize) -> ScanResult {
         files: u64::from(tree.total_files()),
         alloc: tree.total_alloc(),
         logical: tree.total_logical(),
+        private: tree.total_private(),
         ..StatsSnapshot::default()
     };
     ScanResult {
         tree,
         stats,
+        clone_aware: true,
         elapsed: Duration::ZERO,
     }
 }

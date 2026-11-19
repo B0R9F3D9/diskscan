@@ -33,7 +33,8 @@ bitflags! {
     }
 }
 
-/// A directory node. Four nodes fit in a 128-byte Apple Silicon cache line.
+/// A directory node. With clone accounting a node is 40 bytes; the
+/// directory-only tree keeps memory bounded even for millions of entries.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct DirNode {
@@ -41,6 +42,9 @@ pub struct DirNode {
     pub alloc: u64,
     /// Logical bytes in this directory's subtree after rollup.
     pub logical: u64,
+    /// Bytes in this subtree freed immediately on deletion, excluding blocks
+    /// shared through APFS clones or snapshots.
+    pub private: u64,
     pub(crate) parent: DirId,
     pub(crate) name_off: u32,
     /// Number of non-directory entries in this directory's subtree.
@@ -49,7 +53,7 @@ pub struct DirNode {
     pub(crate) flags: u16,
 }
 
-const _: () = assert!(size_of::<DirNode>() == 32);
+const _: () = assert!(size_of::<DirNode>() == 40);
 
 impl DirNode {
     /// Status flags recorded while scanning this directory.
@@ -81,6 +85,7 @@ impl Arena {
         name: &[u8],
         alloc: u64,
         logical: u64,
+        private: u64,
         files: u32,
         flags: NodeFlags,
     ) -> DirId {
@@ -96,6 +101,7 @@ impl Arena {
         self.nodes.push(DirNode {
             alloc,
             logical,
+            private,
             parent,
             name_off,
             files,
@@ -110,12 +116,14 @@ impl Arena {
         id: DirId,
         alloc: u64,
         logical: u64,
+        private: u64,
         files: u32,
         flags: NodeFlags,
     ) {
         let node = &mut self.nodes[id as usize];
         node.alloc = alloc;
         node.logical = logical;
+        node.private = private;
         node.files = files;
         node.flags = flags.bits();
     }
@@ -183,6 +191,7 @@ impl DirTree {
             let parent_node = &mut self.nodes[parent as usize];
             parent_node.alloc = parent_node.alloc.saturating_add(child.alloc);
             parent_node.logical = parent_node.logical.saturating_add(child.logical);
+            parent_node.private = parent_node.private.saturating_add(child.private);
             parent_node.files = parent_node.files.saturating_add(child.files);
         }
     }
@@ -329,6 +338,13 @@ impl DirTree {
         self.nodes[self.root as usize].logical
     }
 
+    /// Bytes freed immediately if the whole tree were deleted, excluding
+    /// blocks shared through APFS clones or snapshots.
+    #[must_use]
+    pub fn total_private(&self) -> u64 {
+        self.nodes[self.root as usize].private
+    }
+
     /// Number of non-directory entries in the whole scanned tree.
     #[must_use]
     pub fn total_files(&self) -> u32 {
@@ -394,16 +410,17 @@ mod tests {
     #[test]
     fn rollup_and_csr_are_consistent() {
         let mut arena = Arena::new();
-        let root = arena.reserve(NO_PARENT, b"", 10, 20, 1, NodeFlags::empty());
-        let a = arena.reserve(root, b"a", 5, 6, 2, NodeFlags::empty());
-        let b = arena.reserve(root, b"b", 100, 200, 3, NodeFlags::empty());
-        let c = arena.reserve(a, b"c", 7, 8, 4, NodeFlags::empty());
+        let root = arena.reserve(NO_PARENT, b"", 10, 20, 11, 1, NodeFlags::empty());
+        let a = arena.reserve(root, b"a", 5, 6, 7, 2, NodeFlags::empty());
+        let b = arena.reserve(root, b"b", 100, 200, 201, 3, NodeFlags::empty());
+        let c = arena.reserve(a, b"c", 7, 8, 9, 4, NodeFlags::empty());
 
         let mut tree = DirTree::new(PathBuf::from("/root"), root, arena);
         tree.finish();
 
         assert_eq!(tree.total_alloc(), 10 + 5 + 100 + 7);
         assert_eq!(tree.total_logical(), 20 + 6 + 200 + 8);
+        assert_eq!(tree.total_private(), 11 + 7 + 201 + 9);
         assert_eq!(tree.total_files(), 1 + 2 + 3 + 4);
         assert_eq!(tree.children(root), &[b, a]);
         assert_eq!(tree.children(a), &[c]);
@@ -415,7 +432,7 @@ mod tests {
     }
 
     #[test]
-    fn node_is_32_bytes() {
-        assert_eq!(std::mem::size_of::<DirNode>(), 32);
+    fn node_is_40_bytes() {
+        assert_eq!(std::mem::size_of::<DirNode>(), 40);
     }
 }

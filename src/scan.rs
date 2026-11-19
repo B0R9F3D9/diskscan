@@ -32,6 +32,10 @@ pub struct ScanOptions {
     pub threads: usize,
     /// Descend into mount points. Autofs triggers are never entered.
     pub cross_mounts: bool,
+    /// Request `ATTR_CMNEXT_PRIVATESIZE` and compute the clone-aware private
+    /// metric. This is opt-in because the attribute makes the kernel's bulk
+    /// scan noticeably slower on large trees.
+    pub clone_aware: bool,
     /// Maximum directory depth. Deeper subtrees are marked and not entered.
     pub max_depth: u32,
     /// Cooperative cancellation flag, useful for a TUI.
@@ -46,6 +50,7 @@ impl ScanOptions {
             root: root.into(),
             threads: 0,
             cross_mounts: false,
+            clone_aware: false,
             max_depth: 2048,
             cancel: Arc::new(AtomicBool::new(false)),
         }
@@ -82,6 +87,9 @@ pub struct StatsSnapshot {
     pub alloc: u64,
     /// Logical bytes in the scanned tree.
     pub logical: u64,
+    /// Bytes freed immediately on deletion, excluding blocks shared through
+    /// APFS clones or snapshots.
+    pub private: u64,
 }
 
 /// Live counters shared with a progress consumer.
@@ -97,6 +105,7 @@ pub struct ScanStats {
     dataless: AtomicU64,
     alloc: AtomicU64,
     logical: AtomicU64,
+    private: AtomicU64,
 }
 
 impl ScanStats {
@@ -114,6 +123,7 @@ impl ScanStats {
             dataless: self.dataless.load(Ordering::Relaxed),
             alloc: self.alloc.load(Ordering::Relaxed),
             logical: self.logical.load(Ordering::Relaxed),
+            private: self.private.load(Ordering::Relaxed),
         }
     }
 }
@@ -125,6 +135,8 @@ pub struct ScanResult {
     pub tree: DirTree,
     /// Final counters, including errors and hard-link statistics.
     pub stats: StatsSnapshot,
+    /// Whether the private metric was computed.
+    pub clone_aware: bool,
     /// Wall-clock duration of the scan.
     pub elapsed: Duration,
 }
@@ -150,7 +162,7 @@ pub fn scan_with_stats(options: &ScanOptions, stats: Arc<ScanStats>) -> Result<S
     let threads = resolve_threads(options.threads);
 
     let mut arena = Arena::new();
-    let root = arena.reserve(NO_PARENT, b"", 0, 0, 0, NodeFlags::empty());
+    let root = arena.reserve(NO_PARENT, b"", 0, 0, 0, 0, NodeFlags::empty());
     let root_fd = sys::open_dir(&root_path)
         .with_context(|| format!("cannot open directory {}", root_path.display()))?;
 
@@ -160,6 +172,7 @@ pub fn scan_with_stats(options: &ScanOptions, stats: Arc<ScanStats>) -> Result<S
         links: HardlinkTable::new(),
         stats: Arc::clone(&stats),
         cross_mounts: options.cross_mounts,
+        clone_aware: options.clone_aware,
         max_depth: options.max_depth,
         cancel: Arc::clone(&options.cancel),
         open_fds: AtomicUsize::new(0),
@@ -202,10 +215,12 @@ pub fn scan_with_stats(options: &ScanOptions, stats: Arc<ScanStats>) -> Result<S
     snapshot.files = u64::from(tree.total_files());
     snapshot.alloc = tree.total_alloc();
     snapshot.logical = tree.total_logical();
+    snapshot.private = tree.total_private();
 
     Ok(ScanResult {
         tree,
         stats: snapshot,
+        clone_aware: options.clone_aware,
         elapsed: started.elapsed(),
     })
 }
@@ -215,6 +230,7 @@ struct ScanCtx {
     links: HardlinkTable,
     stats: Arc<ScanStats>,
     cross_mounts: bool,
+    clone_aware: bool,
     max_depth: u32,
     cancel: Arc<AtomicBool>,
     open_fds: AtomicUsize,
@@ -234,6 +250,7 @@ struct SubDir {
 struct NodeValues {
     alloc: u64,
     logical: u64,
+    private: u64,
     files: u32,
     flags: NodeFlags,
 }
@@ -265,6 +282,7 @@ fn scan_dir(
             NodeValues {
                 alloc: 0,
                 logical: 0,
+                private: 0,
                 files: 0,
                 flags: base_flags | NodeFlags::CANCELED,
             },
@@ -276,6 +294,7 @@ fn scan_dir(
     let mut flags = base_flags;
     let mut self_alloc = 0_u64;
     let mut self_logical = 0_u64;
+    let mut self_private = 0_u64;
     let mut self_files = 0_u32;
     let mut sub_names: Vec<u8> = Vec::new();
     let mut subs: Vec<SubDir> = Vec::new();
@@ -287,7 +306,7 @@ fn scan_dir(
             buf.resize(sys::BULK_BUFFER_U64, 0);
         }
 
-        let result = sys::scan_fd(fd.as_raw_fd(), &mut buf, |entry| {
+        let result = sys::scan_fd(fd.as_raw_fd(), &mut buf, ctx.clone_aware, |entry| {
             let entry_name = entry.name.to_bytes();
             match entry.obj_type {
                 VREG => {
@@ -305,6 +324,9 @@ fn scan_dir(
                     }
                     self_alloc = self_alloc.saturating_add(entry.alloc);
                     self_logical = self_logical.saturating_add(entry.logical);
+                    if ctx.clone_aware {
+                        self_private = self_private.saturating_add(entry.private);
+                    }
                 }
                 VDIR => {
                     if entry_name == b".".as_slice() || entry_name == b"..".as_slice() {
@@ -346,6 +368,9 @@ fn scan_dir(
                     ctx.stats.files.fetch_add(1, Ordering::Relaxed);
                     self_alloc = self_alloc.saturating_add(entry.alloc);
                     self_logical = self_logical.saturating_add(entry.logical);
+                    if ctx.clone_aware {
+                        self_private = self_private.saturating_add(entry.private);
+                    }
                 }
             }
         });
@@ -377,6 +402,7 @@ fn scan_dir(
         NodeValues {
             alloc: self_alloc,
             logical: self_logical,
+            private: self_private,
             files: self_files,
             flags,
         },
@@ -384,6 +410,7 @@ fn scan_dir(
     ctx.stats.dirs.fetch_add(1, Ordering::Relaxed);
     ctx.stats.alloc.fetch_add(self_alloc, Ordering::Relaxed);
     ctx.stats.logical.fetch_add(self_logical, Ordering::Relaxed);
+    ctx.stats.private.fetch_add(self_private, Ordering::Relaxed);
 
     if depth >= ctx.max_depth {
         return;
@@ -408,6 +435,7 @@ fn scan_dir(
             NodeValues {
                 alloc: 0,
                 logical: 0,
+                private: 0,
                 files: 0,
                 flags: child_flags,
             },
@@ -500,6 +528,7 @@ fn record_open_error(
         NodeValues {
             alloc: 0,
             logical: 0,
+            private: 0,
             files: 0,
             flags,
         },
@@ -545,7 +574,14 @@ fn reserve_or_update(
     let mut arena = ctx.arena.lock().expect("arena lock poisoned");
     match reserved {
         Some(id) => {
-            arena.update(id, values.alloc, values.logical, values.files, values.flags);
+            arena.update(
+                id,
+                values.alloc,
+                values.logical,
+                values.private,
+                values.files,
+                values.flags,
+            );
             id
         }
         None => arena.reserve(
@@ -553,6 +589,7 @@ fn reserve_or_update(
             name,
             values.alloc,
             values.logical,
+            values.private,
             values.files,
             values.flags,
         ),

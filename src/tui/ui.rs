@@ -68,11 +68,17 @@ pub(crate) fn draw_app(frame: &mut Frame, app: &mut App) {
     ])
     .split(area);
 
-    let total = app
-        .metric
-        .value(app.tree.total_alloc(), app.tree.total_logical());
+    let total = app.metric.value(
+        app.tree.total_alloc(),
+        app.tree.total_logical(),
+        app.tree.total_private(),
+    );
     let current_node = app.tree.node(app.current);
-    let current_value = app.metric.value(current_node.alloc, current_node.logical);
+    let current_value = app.metric.value(
+        current_node.alloc,
+        current_node.logical,
+        current_node.private,
+    );
     let path = app.tree.path(app.current).display().to_string();
     let header = Paragraph::new(Text::from(vec![
         Line::from(vec![

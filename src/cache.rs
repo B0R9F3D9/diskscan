@@ -24,7 +24,7 @@ use crate::scan::{self, ScanOptions, ScanResult, ScanStats, StatsSnapshot, absol
 use crate::tree::{DirId, DirNode, DirTree, NO_PARENT};
 
 const MAGIC: [u8; 8] = *b"DSCANC01";
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 3;
 const CHECKSUM_BYTES: usize = 8;
 const REPLAY_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -160,6 +160,7 @@ struct CacheMeta {
     event_uuid: [u8; 16],
     event_id: u64,
     cross_mounts: bool,
+    clone_aware: bool,
     max_depth: u32,
     stats: StatsSnapshot,
 }
@@ -326,6 +327,7 @@ fn scan_cached_inner(
                         event_uuid,
                         event_id,
                         cross_mounts: options.cross_mounts,
+                        clone_aware: options.clone_aware,
                         max_depth: options.max_depth,
                         stats: result.stats,
                     };
@@ -379,6 +381,7 @@ fn try_cache(
         return refresh(CacheRefreshReason::RootChanged, None);
     }
     if cached.meta.cross_mounts != options.cross_mounts
+        || cached.meta.clone_aware != options.clone_aware
         || cached.meta.max_depth != options.max_depth
     {
         return refresh(CacheRefreshReason::OptionsChanged, None);
@@ -442,6 +445,7 @@ fn try_cache(
             Probe::Hit(ScanResult {
                 tree,
                 stats: meta.stats,
+                clone_aware: meta.clone_aware,
                 elapsed: started.elapsed(),
             })
         }
@@ -516,6 +520,7 @@ fn incremental_update(
             event_uuid: meta.event_uuid,
             event_id: next_event_id,
             cross_mounts: meta.cross_mounts,
+            clone_aware: meta.clone_aware,
             max_depth: meta.max_depth,
             stats: applied.stats,
         };
@@ -529,6 +534,7 @@ fn incremental_update(
         result: ScanResult {
             tree,
             stats: applied.stats,
+            clone_aware: meta.clone_aware,
             elapsed: started.elapsed(),
         },
         dirs: applied.updated_dirs,
@@ -601,6 +607,7 @@ fn cache_file_path(dir: &Path, root: &Path, options: &ScanOptions) -> PathBuf {
     hash = fnv_update(hash, root.as_os_str().as_bytes());
     hash = fnv_update(hash, b"\0");
     hash = fnv_update(hash, &[u8::from(options.cross_mounts)]);
+    hash = fnv_update(hash, &[u8::from(options.clone_aware)]);
     hash = fnv_update(hash, &options.max_depth.to_le_bytes());
     dir.join(format!("{hash:016x}.cache"))
 }
@@ -666,6 +673,7 @@ fn load_cache(path: &Path) -> io::Result<LoadOutcome> {
     let event_uuid = read_uuid(&mut reader)?;
     let event_id = reader.u64()?;
     let cross_mounts = reader.u8()? != 0;
+    let clone_aware = reader.u8()? != 0;
     let max_depth = reader.u32()?;
     let stats = read_stats(&mut reader)?;
 
@@ -692,6 +700,7 @@ fn load_cache(path: &Path) -> io::Result<LoadOutcome> {
         nodes.push(DirNode {
             alloc: reader.u64()?,
             logical: reader.u64()?,
+            private: reader.u64()?,
             parent: reader.u32()?,
             name_off: reader.u32()?,
             files: reader.u32()?,
@@ -723,6 +732,7 @@ fn load_cache(path: &Path) -> io::Result<LoadOutcome> {
         || stats.files != u64::from(nodes[root as usize].files)
         || stats.alloc != nodes[root as usize].alloc
         || stats.logical != nodes[root as usize].logical
+        || stats.private != nodes[root as usize].private
     {
         return Ok(LoadOutcome::Corrupt);
     }
@@ -734,6 +744,7 @@ fn load_cache(path: &Path) -> io::Result<LoadOutcome> {
             event_uuid,
             event_id,
             cross_mounts,
+            clone_aware,
             max_depth,
             stats,
         },
@@ -767,6 +778,7 @@ fn read_stats(reader: &mut Reader<'_>) -> io::Result<StatsSnapshot> {
         dataless: reader.u64()?,
         alloc: reader.u64()?,
         logical: reader.u64()?,
+        private: reader.u64()?,
     })
 }
 
@@ -781,6 +793,7 @@ fn save_cache(path: &Path, meta: &CacheMeta, tree: &DirTree) -> io::Result<()> {
         || meta.stats.files != u64::from(tree.total_files())
         || meta.stats.alloc != tree.total_alloc()
         || meta.stats.logical != tree.total_logical()
+        || meta.stats.private != tree.total_private()
     {
         return Err(invalid_data("cache stats do not match the tree"));
     }
@@ -799,6 +812,7 @@ fn save_cache(path: &Path, meta: &CacheMeta, tree: &DirTree) -> io::Result<()> {
     writer.buf.extend_from_slice(&meta.event_uuid);
     writer.u64(meta.event_id);
     writer.u8(u8::from(meta.cross_mounts));
+    writer.u8(u8::from(meta.clone_aware));
     writer.u32(meta.max_depth);
     write_stats(&mut writer, &meta.stats);
 
@@ -811,6 +825,7 @@ fn save_cache(path: &Path, meta: &CacheMeta, tree: &DirTree) -> io::Result<()> {
     for node in &tree.nodes {
         writer.u64(node.alloc);
         writer.u64(node.logical);
+        writer.u64(node.private);
         writer.u32(node.parent);
         writer.u32(node.name_off);
         writer.u32(node.files);
@@ -864,6 +879,7 @@ fn write_stats(writer: &mut Writer, stats: &StatsSnapshot) {
     writer.u64(stats.dataless);
     writer.u64(stats.alloc);
     writer.u64(stats.logical);
+    writer.u64(stats.private);
 }
 
 fn create_cache_dir(dir: &Path) -> io::Result<()> {
@@ -1038,6 +1054,7 @@ mod tests {
             event_uuid: [2; 16],
             event_id: 42,
             cross_mounts: false,
+            clone_aware: false,
             max_depth: 2048,
             stats: StatsSnapshot::default(),
         }
@@ -1061,6 +1078,7 @@ mod tests {
         assert_eq!(cached.meta.event_uuid, meta.event_uuid);
         assert_eq!(cached.meta.event_id, meta.event_id);
         assert_eq!(cached.meta.cross_mounts, meta.cross_mounts);
+        assert_eq!(cached.meta.clone_aware, meta.clone_aware);
         assert_eq!(cached.meta.max_depth, meta.max_depth);
         assert_eq!(cached.meta.stats, meta.stats);
 
@@ -1069,6 +1087,7 @@ mod tests {
         assert_eq!(cached.tree.root_path(), result.tree.root_path());
         assert_eq!(cached.tree.total_alloc(), result.tree.total_alloc());
         assert_eq!(cached.tree.total_logical(), result.tree.total_logical());
+        assert_eq!(cached.tree.total_private(), result.tree.total_private());
         assert_eq!(cached.tree.total_files(), result.tree.total_files());
         assert_eq!(cached.tree.names, result.tree.names);
         assert_eq!(cached.tree.children, result.tree.children);
@@ -1076,6 +1095,7 @@ mod tests {
         for (cached_node, original) in cached.tree.nodes.iter().zip(&result.tree.nodes) {
             assert_eq!(cached_node.alloc, original.alloc);
             assert_eq!(cached_node.logical, original.logical);
+            assert_eq!(cached_node.private, original.private);
             assert_eq!(cached_node.parent, original.parent);
             assert_eq!(cached_node.name_off, original.name_off);
             assert_eq!(cached_node.files, original.files);
@@ -1121,5 +1141,10 @@ mod tests {
         options.max_depth = 7;
         let c = cache_file_path(Path::new("/cache"), Path::new("/a"), &options);
         assert_ne!(a, c);
+
+        let mut options = ScanOptions::new("/a");
+        options.clone_aware = true;
+        let d = cache_file_path(Path::new("/cache"), Path::new("/a"), &options);
+        assert_ne!(a, d);
     }
 }

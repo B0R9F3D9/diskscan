@@ -16,6 +16,8 @@ pub struct ReportOptions {
     pub top: usize,
     /// Rank and show logical bytes instead of allocated bytes.
     pub apparent: bool,
+    /// Rank and show private bytes (freed on delete) instead of allocated.
+    pub private: bool,
     /// Print one machine-friendly summary line.
     pub quiet: bool,
 }
@@ -26,6 +28,7 @@ impl Default for ReportOptions {
             depth: 2,
             top: 20,
             apparent: false,
+            private: false,
             quiet: false,
         }
     }
@@ -43,28 +46,54 @@ pub fn write_text<W: Write>(
 ) -> io::Result<()> {
     let tree = &result.tree;
     let root = tree.root();
+    let mut options = *options;
+    options.private &= result.clone_aware;
 
     if options.quiet {
-        writeln!(
-            out,
-            "{}\t{}\t{}\t{}\t{}\t{}",
-            tree.total_alloc(),
-            tree.total_logical(),
-            result.stats.dirs,
-            result.stats.files,
-            result.stats.errors,
-            result.elapsed.as_millis()
-        )?;
+        if result.clone_aware {
+            writeln!(
+                out,
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                tree.total_alloc(),
+                tree.total_logical(),
+                tree.total_private(),
+                result.stats.dirs,
+                result.stats.files,
+                result.stats.errors,
+                result.elapsed.as_millis()
+            )?;
+        } else {
+            writeln!(
+                out,
+                "{}\t{}\t{}\t{}\t{}\t{}",
+                tree.total_alloc(),
+                tree.total_logical(),
+                result.stats.dirs,
+                result.stats.files,
+                result.stats.errors,
+                result.elapsed.as_millis()
+            )?;
+        }
         return Ok(());
     }
 
     writeln!(out, "{}", tree.root_path().display())?;
-    writeln!(
-        out,
-        "Allocated: {}   Logical: {}",
-        format_bytes(tree.total_alloc()),
-        format_bytes(tree.total_logical())
-    )?;
+    if result.clone_aware {
+        writeln!(
+            out,
+            "Allocated: {}   Logical: {}   Private: {}",
+            format_bytes(tree.total_alloc()),
+            format_bytes(tree.total_logical()),
+            format_bytes(tree.total_private())
+        )?;
+    } else {
+        writeln!(
+            out,
+            "Allocated: {}   Logical: {}",
+            format_bytes(tree.total_alloc()),
+            format_bytes(tree.total_logical())
+        )?;
+    }
     writeln!(
         out,
         "Dirs: {}   Files: {}   Errors: {}   Permission denied: {}   Skipped mounts: {}   Elapsed: {:.2?}",
@@ -102,6 +131,7 @@ pub fn write_text<W: Write>(
             depth: u32,
             parent_alloc: u64,
             parent_logical: u64,
+            parent_private: u64,
         },
         More {
             depth: u32,
@@ -114,6 +144,7 @@ pub fn write_text<W: Write>(
         depth: 0,
         parent_alloc: tree.total_alloc(),
         parent_logical: tree.total_logical(),
+        parent_private: tree.total_private(),
     }];
 
     while let Some(frame) = stack.pop() {
@@ -127,11 +158,14 @@ pub fn write_text<W: Write>(
                 depth,
                 parent_alloc,
                 parent_logical,
+                parent_private,
             } => {
                 if depth > 0 {
                     let node = tree.node(id);
-                    let value = metric(node.alloc, node.logical, options.apparent);
-                    let parent_value = if options.apparent {
+                    let value = metric(node.alloc, node.logical, node.private, &options);
+                    let parent_value = if options.private {
+                        parent_private
+                    } else if options.apparent {
                         parent_logical
                     } else {
                         parent_alloc
@@ -157,7 +191,14 @@ pub fn write_text<W: Write>(
                 }
 
                 let mut children = tree.children(id).to_vec();
-                if options.apparent {
+                if options.private {
+                    children.sort_unstable_by(|&left, &right| {
+                        tree.node(right)
+                            .private
+                            .cmp(&tree.node(left).private)
+                            .then_with(|| tree.name(left).cmp(tree.name(right)))
+                    });
+                } else if options.apparent {
                     children.sort_unstable_by(|&left, &right| {
                         tree.node(right)
                             .logical
@@ -181,6 +222,7 @@ pub fn write_text<W: Write>(
                         depth: depth + 1,
                         parent_alloc: node.alloc,
                         parent_logical: node.logical,
+                        parent_private: node.private,
                     });
                 }
             }
@@ -190,8 +232,14 @@ pub fn write_text<W: Write>(
     Ok(())
 }
 
-fn metric(alloc: u64, logical: u64, apparent: bool) -> u64 {
-    if apparent { logical } else { alloc }
+fn metric(alloc: u64, logical: u64, private: u64, options: &ReportOptions) -> u64 {
+    if options.private {
+        private
+    } else if options.apparent {
+        logical
+    } else {
+        alloc
+    }
 }
 
 fn flag_suffix(flags: NodeFlags) -> &'static str {
@@ -234,6 +282,9 @@ struct Meta {
     root: String,
     alloc: u64,
     logical: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    private: Option<u64>,
+    clone_aware: bool,
     dirs: u64,
     files: u64,
     errors: u64,
@@ -252,6 +303,8 @@ struct DirRecord<'a> {
     path: &'a str,
     alloc: u64,
     logical: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    private: Option<u64>,
     files: u32,
     flags: u16,
 }
@@ -266,10 +319,12 @@ pub fn write_json<W: Write>(out: &mut W, result: &ScanResult) -> io::Result<()> 
     let tree = &result.tree;
     let meta = Meta {
         kind: "meta",
-        version: 1,
+        version: 2,
         root: tree.root_path().display().to_string(),
         alloc: tree.total_alloc(),
         logical: tree.total_logical(),
+        private: result.clone_aware.then(|| tree.total_private()),
+        clone_aware: result.clone_aware,
         dirs: result.stats.dirs,
         files: result.stats.files,
         errors: result.stats.errors,
@@ -296,6 +351,7 @@ pub fn write_json<W: Write>(out: &mut W, result: &ScanResult) -> io::Result<()> 
             path: path.as_ref(),
             alloc: tree.node(id).alloc,
             logical: tree.node(id).logical,
+            private: result.clone_aware.then(|| tree.node(id).private),
             files: tree.node(id).files,
             flags: tree.node(id).flags().bits(),
         };

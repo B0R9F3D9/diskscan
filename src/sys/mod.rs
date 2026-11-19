@@ -37,9 +37,9 @@ pub(crate) const BULK_BUFFER_U64: usize = BULK_BUFFER_BYTES / size_of::<u64>();
 
 /// An owned directory entry returned by [`read_dir`].
 ///
-/// `alloc` and `logical` are populated for non-directories. Directories can
-/// have a non-zero logical size in `lstat`, but directory blocks are not part
-/// of the scanner's metric.
+/// `alloc`, `logical`, and `private` are populated for non-directories.
+/// Directories can have a non-zero logical size in `lstat`, but directory
+/// blocks are not part of the scanner's metric.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirEntryInfo {
     /// Raw file name bytes, without the terminating NUL.
@@ -60,6 +60,10 @@ pub struct DirEntryInfo {
     pub alloc: u64,
     /// Logical bytes (`st_size`, the data fork for files).
     pub logical: u64,
+    /// Bytes freed immediately when this file is deleted. Excludes blocks
+    /// trapped in APFS clones or snapshots. Falls back to `alloc` on volumes
+    /// without clone accounting.
+    pub private: u64,
 }
 
 impl DirEntryInfo {
@@ -88,7 +92,7 @@ impl DirEntryInfo {
     }
 }
 
-fn bulk_attrlist() -> libc::attrlist {
+fn bulk_attrlist(clone_aware: bool) -> libc::attrlist {
     libc::attrlist {
         bitmapcount: 5,
         reserved: 0,
@@ -104,7 +108,11 @@ fn bulk_attrlist() -> libc::attrlist {
         fileattr: libc::ATTR_FILE_LINKCOUNT
             | libc::ATTR_FILE_ALLOCSIZE
             | libc::ATTR_FILE_DATALENGTH,
-        forkattr: 0,
+        forkattr: if clone_aware {
+            libc::ATTR_CMNEXT_PRIVATESIZE
+        } else {
+            0
+        },
     }
 }
 
@@ -148,7 +156,12 @@ pub(crate) fn open_dir_at(parent: BorrowedFd<'_>, name: &CStr) -> io::Result<Own
 ///
 /// The callback is invoked while the name points into `buf`; it must not
 /// retain the borrowed entry. Returns the number of entries seen.
-pub(crate) fn scan_fd<F>(fd: RawFd, buf: &mut [u64], mut on_entry: F) -> io::Result<u64>
+pub(crate) fn scan_fd<F>(
+    fd: RawFd,
+    buf: &mut [u64],
+    clone_aware: bool,
+    mut on_entry: F,
+) -> io::Result<u64>
 where
     F: FnMut(Entry<'_>),
 {
@@ -159,9 +172,14 @@ where
         ));
     }
 
-    let mut attrlist = bulk_attrlist();
+    let mut attrlist = bulk_attrlist(clone_aware);
     let buf_bytes = std::mem::size_of_val(buf);
     let mut total = 0_u64;
+    let options = if clone_aware {
+        libc::FSOPT_ATTR_CMN_EXTENDED.into()
+    } else {
+        0
+    };
 
     loop {
         // SAFETY: `attrlist` is initialized, and `buf` is valid for
@@ -172,7 +190,7 @@ where
                 (&raw mut attrlist).cast::<libc::c_void>(),
                 buf.as_mut_ptr().cast::<libc::c_void>(),
                 buf_bytes,
-                0,
+                options,
             )
         };
 
@@ -201,6 +219,7 @@ where
 /// nested directory does not depend on `PATH_MAX`.
 pub struct DirReader {
     root: OwnedFd,
+    clone_aware: bool,
 }
 
 impl DirReader {
@@ -210,8 +229,19 @@ impl DirReader {
     ///
     /// Returns an error if `path` cannot be opened as a directory.
     pub fn open(path: &Path) -> io::Result<Self> {
+        Self::open_with(path, false)
+    }
+
+    /// Opens `path` and requests the clone-aware private size when
+    /// `clone_aware` is set.
+    ///
+    /// # Errors
+    ///
+    /// See [`open`](Self::open).
+    pub fn open_with(path: &Path, clone_aware: bool) -> io::Result<Self> {
         Ok(Self {
             root: open_dir(path)?,
+            clone_aware,
         })
     }
 
@@ -221,7 +251,7 @@ impl DirReader {
     ///
     /// See [`read_dir`].
     pub fn read_root(&self) -> io::Result<Vec<DirEntryInfo>> {
-        read_dir_fd(self.root.as_fd())
+        read_dir_fd(self.root.as_fd(), self.clone_aware)
     }
 
     /// Lists the directory reached by walking `components` from the root.
@@ -249,7 +279,7 @@ impl DirReader {
         }
 
         let fd = current.expect("non-empty components");
-        read_dir_fd(fd.as_fd())
+        read_dir_fd(fd.as_fd(), self.clone_aware)
     }
 }
 
@@ -261,7 +291,16 @@ impl DirReader {
 /// Returns an error if the directory cannot be opened or `getattrlistbulk(2)`
 /// fails with an error other than `EINTR`.
 pub fn read_dir(path: &Path) -> io::Result<Vec<DirEntryInfo>> {
-    let reader = DirReader::open(path)?;
+    read_dir_with(path, false)
+}
+
+/// Lists one directory, optionally requesting the clone-aware private size.
+///
+/// # Errors
+///
+/// See [`read_dir`].
+pub fn read_dir_with(path: &Path, clone_aware: bool) -> io::Result<Vec<DirEntryInfo>> {
+    let reader = DirReader::open_with(path, clone_aware)?;
     reader.read_root()
 }
 
@@ -273,7 +312,7 @@ pub fn read_dir(path: &Path) -> io::Result<Vec<DirEntryInfo>> {
 /// # Errors
 ///
 /// See [`read_dir`]. Returns `ELOOP` when `path` is a symlink.
-pub(crate) fn read_dir_nofollow(path: &Path) -> io::Result<Vec<DirEntryInfo>> {
+pub(crate) fn read_dir_nofollow(path: &Path, clone_aware: bool) -> io::Result<Vec<DirEntryInfo>> {
     let c_path = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
     // SAFETY: `c_path` is a valid NUL-terminated path for the duration of the
@@ -289,10 +328,10 @@ pub(crate) fn read_dir_nofollow(path: &Path) -> io::Result<Vec<DirEntryInfo>> {
     }
     // SAFETY: `fd` is a fresh, valid descriptor owned by this function.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    read_dir_fd(fd.as_fd())
+    read_dir_fd(fd.as_fd(), clone_aware)
 }
 
-fn read_dir_fd(fd: BorrowedFd<'_>) -> io::Result<Vec<DirEntryInfo>> {
+fn read_dir_fd(fd: BorrowedFd<'_>, clone_aware: bool) -> io::Result<Vec<DirEntryInfo>> {
     // `getattrlistbulk` reads from the descriptor's current offset and keeps
     // returning 0 after EOF. `DirReader::read_root` reuses its anchor
     // descriptor, so every listing has to rewind first.
@@ -305,7 +344,7 @@ fn read_dir_fd(fd: BorrowedFd<'_>) -> io::Result<Vec<DirEntryInfo>> {
     let mut buf = vec![0_u64; BULK_BUFFER_U64];
     let mut entries = Vec::new();
 
-    scan_fd(fd.as_raw_fd(), &mut buf, |entry| {
+    scan_fd(fd.as_raw_fd(), &mut buf, clone_aware, |entry| {
         entries.push(DirEntryInfo {
             name: entry.name.to_bytes().to_vec(),
             dev: entry.dev,
@@ -316,6 +355,7 @@ fn read_dir_fd(fd: BorrowedFd<'_>) -> io::Result<Vec<DirEntryInfo>> {
             link_count: entry.link_count,
             alloc: entry.alloc,
             logical: entry.logical,
+            private: entry.private,
         });
     })?;
 

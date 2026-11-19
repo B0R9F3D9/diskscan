@@ -30,13 +30,15 @@ use files::{Row, build_rows};
 pub(crate) enum Metric {
     Alloc,
     Logical,
+    Private,
 }
 
 impl Metric {
-    pub(crate) fn value(self, alloc: u64, logical: u64) -> u64 {
+    pub(crate) fn value(self, alloc: u64, logical: u64, private: u64) -> u64 {
         match self {
             Self::Alloc => alloc,
             Self::Logical => logical,
+            Self::Private => private,
         }
     }
 
@@ -44,18 +46,21 @@ impl Metric {
         match self {
             Self::Alloc => "allocated",
             Self::Logical => "logical",
+            Self::Private => "private",
         }
     }
 
-    fn toggled(self) -> Self {
+    fn toggled(self, clone_aware: bool) -> Self {
         match self {
             Self::Alloc => Self::Logical,
+            Self::Logical if clone_aware => Self::Private,
             Self::Logical => Self::Alloc,
+            Self::Private => Self::Alloc,
         }
     }
 }
 
-pub fn run(path: PathBuf, cache: CacheOptions) -> Result<()> {
+pub fn run(path: PathBuf, cache: CacheOptions, clone_aware: bool) -> Result<()> {
     install_panic_hook();
     enable_raw_mode().context("cannot enable raw mode")?;
     let _session = Session;
@@ -65,7 +70,7 @@ pub fn run(path: PathBuf, cache: CacheOptions) -> Result<()> {
     let mut terminal = Terminal::new(backend).context("cannot initialize terminal")?;
     terminal.clear().context("cannot clear terminal")?;
 
-    let result = run_app(&mut terminal, path, cache);
+    let result = run_app(&mut terminal, path, cache, clone_aware);
     drop(terminal);
     result
 }
@@ -97,13 +102,14 @@ pub(crate) struct ScanJob {
 }
 
 impl ScanJob {
-    fn start(root: PathBuf, cache: CacheOptions, refresh: bool) -> Self {
+    fn start(root: PathBuf, cache: CacheOptions, refresh: bool, clone_aware: bool) -> Self {
         let stats = Arc::new(ScanStats::default());
         let cancel = Arc::new(AtomicBool::new(false));
         let options = ScanOptions {
             root: root.clone(),
             threads: 0,
             cross_mounts: false,
+            clone_aware,
             max_depth: 2048,
             cancel: Arc::clone(&cancel),
         };
@@ -153,6 +159,7 @@ pub(crate) struct App {
     pub(crate) selected: usize,
     pub(crate) offset: usize,
     pub(crate) metric: Metric,
+    pub(crate) clone_aware: bool,
     pub(crate) status: Option<String>,
     pub(crate) stats: StatsSnapshot,
     pub(crate) elapsed: Duration,
@@ -169,10 +176,11 @@ impl App {
         let ScanResult {
             tree,
             stats,
+            clone_aware,
             elapsed,
         } = result;
         let current = tree.root();
-        let reader = DirReader::open(tree.root_path())
+        let reader = DirReader::open_with(tree.root_path(), clone_aware)
             .context("cannot open the scan root for file listing")?;
         let mut app = Self {
             tree,
@@ -183,6 +191,7 @@ impl App {
             selected: 0,
             offset: 0,
             metric,
+            clone_aware,
             status: None,
             stats,
             elapsed,
@@ -297,7 +306,7 @@ impl App {
             .rows
             .get(self.selected)
             .map(|row| (row.id, row.name.clone()));
-        self.metric = self.metric.toggled();
+        self.metric = self.metric.toggled(self.clone_aware);
         self.reload();
         let Some(position) = selected.and_then(|(id, name)| {
             self.rows
@@ -330,8 +339,14 @@ fn run_app(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     path: PathBuf,
     cache: CacheOptions,
+    clone_aware: bool,
 ) -> Result<()> {
-    let mut job = Some(ScanJob::start(path, cache.clone(), cache.refresh));
+    let mut job = Some(ScanJob::start(
+        path,
+        cache.clone(),
+        cache.refresh,
+        clone_aware,
+    ));
     let mut app: Option<App> = None;
 
     loop {
@@ -399,7 +414,7 @@ fn run_app(
         }
 
         if let Some(root) = rescan {
-            job = Some(ScanJob::start(root, cache.clone(), true));
+            job = Some(ScanJob::start(root, cache.clone(), true, clone_aware));
             app = None;
         }
     }
