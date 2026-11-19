@@ -17,3 +17,16 @@ jobs:
       - run: cargo test
       - run: cargo bench --no-run
       - run: cargo doc --no-deps
+
+  package:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup target add x86_64-apple-darwin
+      - run: ./scripts/package.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: diskscan-universal
+          path: dist/diskscan-*-universal.tar.gz
+          if-no-files-found: error

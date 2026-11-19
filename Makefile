@@ -8,7 +8,7 @@ BENCH_JOBS ?= 1
 	bench bench-parse bench-scan bench-tree bench-quick bench-real \
 	run-scan run-scan-release run-scan-cache run-scan-cache-release \
 	run-tui run-tui-release run-tui-no-cache \
-	profile-scan profile-tui doc clean
+	profile-scan profile-tui doc package clean
 
 help: ## Show available Makefile targets
 	@printf "%-22s %s\n" "Target" "Description"
@@ -91,6 +91,9 @@ profile-tui: ## Open the TUI with the profiling profile
 
 doc: ## Build API documentation
 	$(CARGO) doc --no-deps
+
+package: ## Build a universal archive and Homebrew formula
+	./scripts/package.sh
 
 clean: ## Remove target artifacts
 	$(CARGO) clean

@@ -1,0 +1,18 @@
+class Diskscan < Formula
+  desc "Fast APFS disk usage scanner for macOS"
+  homepage "@HOMEPAGE@"
+  url "@URL@"
+  sha256 "@SHA256@"
+  version "@VERSION@"
+  license "MIT"
+
+  depends_on :macos
+
+  def install
+    bin.install "diskscan"
+  end
+
+  test do
+    assert_match "diskscan", shell_output("#{bin}/diskscan --version")
+  end
+end

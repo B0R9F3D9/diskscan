@@ -17,6 +17,33 @@ cargo build --release
 
 Requires macOS. Tested on macOS 27.2.1 / arm64; the code is macOS-only.
 
+## Packaging
+
+`make package` builds a universal `arm64` + `x86_64` binary with the `dist`
+profile, stages it with the README and license, creates
+`dist/diskscan-<version>-universal.tar.gz`, prints its SHA-256, and generates
+a Homebrew formula at `dist/diskscan.rb`.
+
+For a real release, point the formula at your repository first:
+
+```bash
+DISKSCAN_HOMEPAGE=https://github.com/you/diskscan \
+DISKSCAN_DOWNLOAD_BASE=https://github.com/you/diskscan/releases/download/v0.1.0 \
+make package
+```
+
+To sign the binary with a Developer ID certificate:
+
+```bash
+CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" make package
+```
+
+Notarization is a separate release step (`xcrun notarytool submit`); the
+script signs with the hardened runtime but does not store credentials. Upload
+the archive to the release URL used by the formula, then run
+`brew install --build-from-source ./dist/diskscan.rb` or place the formula in
+a tap.
+
 ## Make targets
 
 `make` prints the available targets. The most useful:
@@ -31,6 +58,7 @@ make run-scan-cache   # scan with the persistent cache
 make run-tui          # open the TUI on .
 make run-tui-no-cache # open the TUI without the cache
 make doc              # build API documentation
+make package          # universal archive + Homebrew formula
 ```
 
 To benchmark a real tree:
