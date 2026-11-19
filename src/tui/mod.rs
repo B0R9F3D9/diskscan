@@ -111,6 +111,8 @@ impl ScanJob {
             cross_mounts: false,
             clone_aware,
             max_depth: 2048,
+            top_files: 0,
+            top_metric: diskscan::scan::FileMetric::Alloc,
             cancel: Arc::clone(&cancel),
         };
         let cache = CacheOptions { refresh, ..cache };
@@ -177,6 +179,7 @@ impl App {
             tree,
             stats,
             clone_aware,
+            top_files: _,
             elapsed,
         } = result;
         let current = tree.root();

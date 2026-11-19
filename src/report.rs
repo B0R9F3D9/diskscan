@@ -119,6 +119,32 @@ pub fn write_text<W: Write>(
         )?;
     }
 
+    if !result.top_files.is_empty() {
+        writeln!(out)?;
+        writeln!(out, "Largest files:")?;
+        let total = metric(
+            tree.total_alloc(),
+            tree.total_logical(),
+            tree.total_private(),
+            &options,
+        );
+        for file in &result.top_files {
+            let value = metric(file.alloc, file.logical, file.private, &options);
+            let percent = if total == 0 {
+                0.0
+            } else {
+                value as f64 / total as f64 * 100.0
+            };
+            writeln!(
+                out,
+                "{:>10} {:>5.1}%  {}",
+                format_bytes(value),
+                percent,
+                file.path.display()
+            )?;
+        }
+    }
+
     writeln!(out)?;
 
     if options.depth == 0 {
@@ -309,8 +335,20 @@ struct DirRecord<'a> {
     flags: u16,
 }
 
-/// Writes a versioned NDJSON stream: one metadata record followed by one
-/// record per directory in preorder.
+#[derive(Serialize)]
+struct FileRecord<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    path: &'a str,
+    alloc: u64,
+    logical: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    private: Option<u64>,
+}
+
+/// Writes a versioned NDJSON stream: one metadata record, one record per
+/// directory in preorder, then the requested top files when
+/// `--top-files` was used.
 ///
 /// # Errors
 ///
@@ -362,6 +400,26 @@ pub fn write_json<W: Write>(out: &mut W, result: &ScanResult) -> io::Result<()> 
             error = Some(write_error);
         }
     });
+
+    if error.is_none() {
+        for file in &result.top_files {
+            let path = file.path.to_string_lossy();
+            let record = FileRecord {
+                kind: "file",
+                path: path.as_ref(),
+                alloc: file.alloc,
+                logical: file.logical,
+                private: result.clone_aware.then_some(file.private),
+            };
+            let written = serde_json::to_writer(&mut *out, &record)
+                .map_err(io::Error::other)
+                .and_then(|()| out.write_all(b"\n"));
+            if let Err(write_error) = written {
+                error = Some(write_error);
+                break;
+            }
+        }
+    }
 
     match error {
         Some(error) => Err(error),

@@ -70,6 +70,7 @@ Useful scan options:
 --cross-mounts    descend into mount points (autofs triggers are never entered)
 --depth N         text output depth (default 2)
 --top N           children shown per directory (default 20)
+--top-files N     largest files shown after the directory tree
 --apparent        rank/show logical bytes instead of allocated bytes
 --private         rank/show private bytes (freed on delete) instead
 --quiet           one tab-separated summary line
@@ -91,6 +92,9 @@ target/release/diskscan scan ~/Library --apparent --top 30
 # clone-aware space that deleting entries would free
 target/release/diskscan scan ~/Downloads --private
 
+# largest files after the directory tree
+target/release/diskscan scan ~/Downloads --top-files 20
+
 # machine-readable stream
 target/release/diskscan scan /System/Volumes/Data --json > data.ndjson
 ```
@@ -109,6 +113,8 @@ alloc_bytes  logical_bytes  private_bytes  dirs  files  errors  elapsed_ms
 
 Text and NDJSON output contain directories only. Files are shown in the TUI
 on demand and are included in the per-directory totals and file counts.
+`--top-files N` adds a ranked file list to the text report and appends
+`"type":"file"` records to NDJSON.
 NDJSON metadata always includes `clone_aware`; when `--private` is enabled,
 metadata and directory records also include `private` (format version 2).
 
@@ -205,6 +211,8 @@ Notes:
   devices that such a scan enters.
 - `--private` uses a separate cache entry: clone-aware and ordinary trees have
   different counters.
+- `--top-files` always performs a fresh walk because the cache stores only
+  directories; the resulting tree still refreshes the cache.
 - Incremental updates need a tree without duplicate hard links. `/` and Cargo
   `target` trees often contain duplicates, so they fall back to a full scan
   when something changes.
@@ -360,18 +368,19 @@ corruption rejection, FSEvents replay, and a clean cache hit. Incremental
 update tests compare every directory's totals with a fresh scan after file
 changes, new/removed/renamed directories, type changes, depth limits, and
 hard-link fallbacks. A clone test verifies that shared extents are not
-reported as private space until the other clone is deleted.
+reported as private space until the other clone is deleted. Top-file tests
+cover ranking by allocated and logical bytes, sparse files, and hard-link
+deduplication.
 
 ## Roadmap
 
 Completed: FFI/parser, parallel scanner, compact directory tree, text/NDJSON
 CLI, TUI, Criterion benchmarks, the persistent cache with FSEvents replay,
-incremental subtree updates with hardlink-safe fallback, and clone-aware
-private-size accounting.
+incremental subtree updates with hardlink-safe fallback, clone-aware
+private-size accounting, and top-N file reporting.
 
 Remaining:
 
-- Top-N files in CLI output.
 - Packaging: universal binary/Homebrew, signing/notarization.
 
 ## Limitations

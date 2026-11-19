@@ -24,5 +24,7 @@ pub mod tree;
 pub use cache::{
     CacheOptions, CacheRefreshReason, CacheState, CachedScan, scan_cached, scan_cached_with_stats,
 };
-pub use scan::{ScanOptions, ScanResult, ScanStats, StatsSnapshot, scan, scan_with_stats};
+pub use scan::{
+    FileMetric, ScanOptions, ScanResult, ScanStats, StatsSnapshot, TopFile, scan, scan_with_stats,
+};
 pub use tree::{DirId, DirNode, DirTree, NO_PARENT, NodeFlags};

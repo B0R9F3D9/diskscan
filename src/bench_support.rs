@@ -349,6 +349,7 @@ pub fn scan_result_fixture(dirs: usize) -> ScanResult {
         tree,
         stats,
         clone_aware: true,
+        top_files: Vec::new(),
         elapsed: Duration::ZERO,
     }
 }

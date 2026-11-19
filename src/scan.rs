@@ -1,9 +1,10 @@
 //! Parallel directory traversal.
 
 use std::cell::RefCell;
-use std::ffi::CStr;
+use std::ffi::{CStr, OsStr};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,6 +24,49 @@ thread_local! {
     static BULK_BUF: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Which size metric to rank files by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FileMetric {
+    /// Allocated bytes.
+    #[default]
+    Alloc,
+    /// Logical bytes.
+    Logical,
+    /// Private bytes (requires [`ScanOptions::clone_aware`]).
+    Private,
+}
+
+impl FileMetric {
+    fn value(self, alloc: u64, logical: u64, private: u64) -> u64 {
+        match self {
+            Self::Alloc => alloc,
+            Self::Logical => logical,
+            Self::Private => private,
+        }
+    }
+}
+
+/// One of the largest files found during a scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopFile {
+    /// Absolute path.
+    pub path: PathBuf,
+    /// Allocated bytes.
+    pub alloc: u64,
+    /// Logical bytes.
+    pub logical: u64,
+    /// Private bytes (zero unless clone accounting was enabled).
+    pub private: u64,
+}
+
+impl TopFile {
+    /// Value used for ranking and display.
+    #[must_use]
+    pub fn value(&self, metric: FileMetric) -> u64 {
+        metric.value(self.alloc, self.logical, self.private)
+    }
+}
+
 /// Options controlling a scan.
 #[derive(Debug, Clone)]
 pub struct ScanOptions {
@@ -38,6 +82,10 @@ pub struct ScanOptions {
     pub clone_aware: bool,
     /// Maximum directory depth. Deeper subtrees are marked and not entered.
     pub max_depth: u32,
+    /// Collect the largest `top_files` files; `0` disables collection.
+    pub top_files: usize,
+    /// Metric used to rank [`ScanOptions::top_files`].
+    pub top_metric: FileMetric,
     /// Cooperative cancellation flag, useful for a TUI.
     pub cancel: Arc<AtomicBool>,
 }
@@ -52,6 +100,8 @@ impl ScanOptions {
             cross_mounts: false,
             clone_aware: false,
             max_depth: 2048,
+            top_files: 0,
+            top_metric: FileMetric::Alloc,
             cancel: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -137,6 +187,9 @@ pub struct ScanResult {
     pub stats: StatsSnapshot,
     /// Whether the private metric was computed.
     pub clone_aware: bool,
+    /// Largest files, sorted by [`ScanOptions::top_metric`]. Empty when
+    /// top-file collection was not requested.
+    pub top_files: Vec<TopFile>,
     /// Wall-clock duration of the scan.
     pub elapsed: Duration,
 }
@@ -174,6 +227,9 @@ pub fn scan_with_stats(options: &ScanOptions, stats: Arc<ScanStats>) -> Result<S
         cross_mounts: options.cross_mounts,
         clone_aware: options.clone_aware,
         max_depth: options.max_depth,
+        top: Mutex::new(TopFiles::new(options.top_files, options.top_metric)),
+        top_limit: options.top_files,
+        top_metric: options.top_metric,
         cancel: Arc::clone(&options.cancel),
         open_fds: AtomicUsize::new(0),
         fd_budget: sys::fd_budget(soft_limit),
@@ -209,6 +265,11 @@ pub fn scan_with_stats(options: &ScanOptions, stats: Arc<ScanStats>) -> Result<S
         ctx.arena.into_inner().expect("arena lock poisoned"),
     );
     tree.finish();
+    let top_files = ctx
+        .top
+        .into_inner()
+        .expect("top-files lock poisoned")
+        .into_top_files(&tree);
 
     let mut snapshot = stats.snapshot();
     snapshot.dirs = u64::try_from(tree.len()).unwrap_or(u64::MAX);
@@ -221,6 +282,7 @@ pub fn scan_with_stats(options: &ScanOptions, stats: Arc<ScanStats>) -> Result<S
         tree,
         stats: snapshot,
         clone_aware: options.clone_aware,
+        top_files,
         elapsed: started.elapsed(),
     })
 }
@@ -232,6 +294,9 @@ struct ScanCtx {
     cross_mounts: bool,
     clone_aware: bool,
     max_depth: u32,
+    top: Mutex<TopFiles>,
+    top_limit: usize,
+    top_metric: FileMetric,
     cancel: Arc<AtomicBool>,
     open_fds: AtomicUsize,
     fd_budget: usize,
@@ -253,6 +318,116 @@ struct NodeValues {
     private: u64,
     files: u32,
     flags: NodeFlags,
+}
+
+#[derive(Debug)]
+struct FileCandidate {
+    name: Vec<u8>,
+    alloc: u64,
+    logical: u64,
+    private: u64,
+}
+
+impl FileCandidate {
+    fn value(&self, metric: FileMetric) -> u64 {
+        metric.value(self.alloc, self.logical, self.private)
+    }
+}
+
+/// Bounded top-N collector. Entries stay sorted by the selected metric so a
+/// new candidate is compared against the current minimum only.
+struct TopFiles {
+    limit: usize,
+    metric: FileMetric,
+    entries: Vec<(DirId, FileCandidate)>,
+}
+
+impl TopFiles {
+    fn new(limit: usize, metric: FileMetric) -> Self {
+        Self {
+            limit,
+            metric,
+            entries: Vec::with_capacity(limit),
+        }
+    }
+
+    fn offer(&mut self, parent: DirId, candidate: FileCandidate) {
+        if self.limit == 0 {
+            return;
+        }
+        let value = candidate.value(self.metric);
+        if self.entries.len() >= self.limit
+            && self
+                .entries
+                .last()
+                .is_some_and(|(_, current)| value <= current.value(self.metric))
+        {
+            return;
+        }
+        let position = self
+            .entries
+            .partition_point(|(_, current)| current.value(self.metric) > value);
+        self.entries.insert(position, (parent, candidate));
+        if self.entries.len() > self.limit {
+            self.entries.pop();
+        }
+    }
+
+    fn into_top_files(self, tree: &DirTree) -> Vec<TopFile> {
+        let metric = self.metric;
+        let mut files: Vec<TopFile> = self
+            .entries
+            .into_iter()
+            .map(|(parent, candidate)| TopFile {
+                path: tree.path(parent).join(OsStr::from_bytes(&candidate.name)),
+                alloc: candidate.alloc,
+                logical: candidate.logical,
+                private: candidate.private,
+            })
+            .collect();
+        files.sort_unstable_by(|left, right| {
+            right
+                .value(metric)
+                .cmp(&left.value(metric))
+                .then_with(|| left.path.cmp(&right.path))
+        });
+        files
+    }
+}
+
+fn offer_candidate(
+    local: &mut Vec<FileCandidate>,
+    limit: usize,
+    metric: FileMetric,
+    name: &[u8],
+    alloc: u64,
+    logical: u64,
+    private: u64,
+) {
+    if limit == 0 {
+        return;
+    }
+    let value = metric.value(alloc, logical, private);
+    if local.len() >= limit
+        && local
+            .last()
+            .is_some_and(|candidate| value <= candidate.value(metric))
+    {
+        return;
+    }
+    let position = local.partition_point(|candidate| candidate.value(metric) > value);
+    local.insert(
+        position,
+        FileCandidate {
+            name: name.to_vec(),
+            alloc,
+            logical,
+            private,
+        },
+    );
+    if local.len() > limit {
+        local.pop();
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -296,6 +471,7 @@ fn scan_dir(
     let mut self_logical = 0_u64;
     let mut self_private = 0_u64;
     let mut self_files = 0_u32;
+    let mut top_local: Vec<FileCandidate> = Vec::new();
     let mut sub_names: Vec<u8> = Vec::new();
     let mut subs: Vec<SubDir> = Vec::new();
     let mut read_error: Option<io::Error> = None;
@@ -326,6 +502,17 @@ fn scan_dir(
                     self_logical = self_logical.saturating_add(entry.logical);
                     if ctx.clone_aware {
                         self_private = self_private.saturating_add(entry.private);
+                    }
+                    if ctx.top_limit > 0 {
+                        offer_candidate(
+                            &mut top_local,
+                            ctx.top_limit,
+                            ctx.top_metric,
+                            entry_name,
+                            entry.alloc,
+                            entry.logical,
+                            if ctx.clone_aware { entry.private } else { 0 },
+                        );
                     }
                 }
                 VDIR => {
@@ -371,6 +558,17 @@ fn scan_dir(
                     if ctx.clone_aware {
                         self_private = self_private.saturating_add(entry.private);
                     }
+                    if ctx.top_limit > 0 {
+                        offer_candidate(
+                            &mut top_local,
+                            ctx.top_limit,
+                            ctx.top_metric,
+                            entry_name,
+                            entry.alloc,
+                            entry.logical,
+                            if ctx.clone_aware { entry.private } else { 0 },
+                        );
+                    }
                 }
             }
         });
@@ -411,6 +609,13 @@ fn scan_dir(
     ctx.stats.alloc.fetch_add(self_alloc, Ordering::Relaxed);
     ctx.stats.logical.fetch_add(self_logical, Ordering::Relaxed);
     ctx.stats.private.fetch_add(self_private, Ordering::Relaxed);
+
+    if !top_local.is_empty() {
+        let mut top = ctx.top.lock().expect("top-files lock poisoned");
+        for candidate in top_local {
+            top.offer(me, candidate);
+        }
+    }
 
     if depth >= ctx.max_depth {
         return;

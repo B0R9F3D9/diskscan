@@ -10,7 +10,7 @@ use clap::{Args, Parser, Subcommand};
 
 use diskscan::cache::{CacheOptions, CacheState, scan_cached};
 use diskscan::report::{self, ReportOptions};
-use diskscan::scan::ScanOptions;
+use diskscan::scan::{FileMetric, ScanOptions};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -60,6 +60,9 @@ struct ScanArgs {
     /// Rank/show private bytes (freed on delete) in text output.
     #[arg(long, conflicts_with = "apparent")]
     private: bool,
+    /// Show the largest N files after the directory tree.
+    #[arg(long, default_value_t = 0, value_name = "N")]
+    top_files: usize,
     /// Print one machine-friendly summary line.
     #[arg(long, conflicts_with = "json")]
     quiet: bool,
@@ -108,6 +111,14 @@ fn run_scan(args: ScanArgs) -> Result<()> {
     options.cross_mounts = args.cross_mounts;
     options.clone_aware = args.private;
     options.max_depth = args.max_depth;
+    options.top_files = args.top_files;
+    options.top_metric = if args.private {
+        FileMetric::Private
+    } else if args.apparent {
+        FileMetric::Logical
+    } else {
+        FileMetric::Alloc
+    };
     options.cancel = Arc::new(AtomicBool::new(false));
 
     let cache = CacheOptions {

@@ -68,6 +68,9 @@ pub enum CacheRefreshReason {
     TooManyEvents,
     /// The event paths could not be applied to the cached tree safely.
     IncrementalUnavailable,
+    /// Top-file collection needs a fresh walk because the cache stores only
+    /// directories.
+    TopFilesRequireFullScan,
     /// FSEvents could not be initialized or replayed.
     FseventsUnavailable,
     /// FSEvents reported dropped or coalesced events that require a rescan.
@@ -100,6 +103,7 @@ impl CacheRefreshReason {
             Self::HardlinksRequireFullScan => "hardlinks require a full scan",
             Self::TooManyEvents => "too many filesystem events",
             Self::IncrementalUnavailable => "incremental update unavailable",
+            Self::TopFilesRequireFullScan => "top files require a full scan",
             Self::FseventsUnavailable => "FSEvents unavailable",
             Self::FseventsMustRescan => "FSEvents requested a full rescan",
             Self::FseventsTimedOut => "FSEvents replay timed out",
@@ -258,6 +262,12 @@ fn scan_cached_inner(
     let probe = if cache.refresh {
         Probe::Refresh {
             reason: CacheRefreshReason::RefreshRequested,
+            warning: None,
+        }
+    } else if options.top_files > 0 {
+        // The cache stores directories only, so ranking files requires a walk.
+        Probe::Refresh {
+            reason: CacheRefreshReason::TopFilesRequireFullScan,
             warning: None,
         }
     } else {
@@ -446,6 +456,7 @@ fn try_cache(
                 tree,
                 stats: meta.stats,
                 clone_aware: meta.clone_aware,
+                top_files: Vec::new(),
                 elapsed: started.elapsed(),
             })
         }
@@ -535,6 +546,7 @@ fn incremental_update(
             tree,
             stats: applied.stats,
             clone_aware: meta.clone_aware,
+            top_files: Vec::new(),
             elapsed: started.elapsed(),
         },
         dirs: applied.updated_dirs,
